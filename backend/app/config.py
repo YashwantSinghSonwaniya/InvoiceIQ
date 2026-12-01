@@ -1,0 +1,57 @@
+"""Central configuration. All paths are absolute so the server behaves the same
+regardless of the working directory it is started from."""
+import os
+from decimal import Decimal
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BACKEND_DIR / ".env")
+
+
+def _bool(name: str, default: bool) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
+
+
+DATA_DIR = Path(os.getenv("DATA_DIR", BACKEND_DIR / "data")).resolve()
+UPLOAD_DIR = DATA_DIR / "uploads"
+INCOMING_DIR = UPLOAD_DIR / "incoming"
+SAMPLES_DIR = BACKEND_DIR / "samples"
+FRONTEND_DIST = Path(os.getenv("FRONTEND_DIST", BACKEND_DIR.parent / "frontend" / "dist")).resolve()
+
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'invoiceiq.db'}")
+
+# File intake limits
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024
+MAX_PAGES = int(os.getenv("MAX_PAGES", "20"))
+
+# Matching policy (overridable per PO)
+TOLERANCE_PCT = Decimal(os.getenv("TOLERANCE_PCT", "2"))        # % of PO amount
+TOLERANCE_ABS = Decimal(os.getenv("TOLERANCE_ABS", "5000"))     # absolute cap in INR
+ARITHMETIC_TOLERANCE = Decimal(os.getenv("ARITHMETIC_TOLERANCE", "1.00"))
+DEFAULT_CURRENCY = os.getenv("DEFAULT_CURRENCY", "INR")
+
+# OCR
+OCR_MIN_CHARS_PER_PAGE = int(os.getenv("OCR_MIN_CHARS_PER_PAGE", "30"))
+OCR_MIN_CONFIDENCE = float(os.getenv("OCR_MIN_CONFIDENCE", "70"))
+
+# LLM extraction (optional: the pipeline falls back to the rule-based parser)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").lower()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "45"))
+LLM_ENABLED = _bool("LLM_ENABLED", True) and bool(GEMINI_API_KEY)
+
+# Demo behaviour
+DEMO_MODE = _bool("DEMO_MODE", True)
+DEMO_KEY = os.getenv("DEMO_KEY", "")  # if set, required for /api/admin/reset-demo
+# Minimum time a stage stays visible in the live view. Only delays *publishing*
+# the next stage; the real measured duration of every stage is stored and shown.
+STAGE_MIN_VISIBLE_MS = int(os.getenv("STAGE_MIN_VISIBLE_MS", "450" if DEMO_MODE else "0"))
+
+CORS_ORIGINS = [o.strip() for o in os.getenv(
+    "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip()]
+
+for _d in (DATA_DIR, UPLOAD_DIR, INCOMING_DIR):
+    _d.mkdir(parents=True, exist_ok=True)

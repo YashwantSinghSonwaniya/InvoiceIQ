@@ -1,0 +1,287 @@
+"""Processing runs, sample launcher, PDF preview, and real-time SSE streaming."""
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy.orm import Session
+
+from app.config import INCOMING_DIR, MAX_UPLOAD_BYTES, SAMPLES_DIR
+from app.database import SessionLocal, get_db
+from app.models import AuditEvent, Invoice, ProcessingRun, RunStep
+from app.pipeline.orchestrator import create_run, launch_run_async
+
+router = APIRouter(prefix="/api", tags=["runs"])
+
+
+def _load_manifest() -> List[Dict[str, Any]]:
+    manifest_path = SAMPLES_DIR / "manifest.json"
+    if not manifest_path.exists():
+        return []
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _serialize_step(s: RunStep) -> Dict[str, Any]:
+    return {
+        "id": s.id,
+        "seq": s.seq,
+        "stage_key": s.stage_key,
+        "label": s.label,
+        "status": s.status,
+        "summary": s.summary or "",
+        "details": s.details or {},
+        "started_at": s.started_at.isoformat() if s.started_at else None,
+        "duration_ms": s.duration_ms,
+    }
+
+
+def _serialize_invoice_brief(inv: Invoice) -> Dict[str, Any]:
+    return {
+        "id": inv.id,
+        "run_id": inv.run_id,
+        "vendor_id": inv.vendor_id,
+        "vendor_name": inv.vendor.name if inv.vendor else inv.vendor_name_raw,
+        "vendor_name_raw": inv.vendor_name_raw,
+        "vendor_gstin": inv.vendor_gstin,
+        "invoice_number": inv.invoice_number,
+        "invoice_date": inv.invoice_date.isoformat() if inv.invoice_date else None,
+        "due_date": inv.due_date.isoformat() if inv.due_date else None,
+        "currency": inv.currency,
+        "subtotal": float(inv.subtotal) if inv.subtotal is not None else None,
+        "discount": float(inv.discount) if inv.discount is not None else None,
+        "tax_total": float(inv.tax_total) if inv.tax_total is not None else None,
+        "cgst": float(inv.cgst) if inv.cgst is not None else None,
+        "sgst": float(inv.sgst) if inv.sgst is not None else None,
+        "igst": float(inv.igst) if inv.igst is not None else None,
+        "round_off": float(inv.round_off) if inv.round_off is not None else None,
+        "total": float(inv.total) if inv.total is not None else None,
+        "tax_inclusive": bool(inv.tax_inclusive),
+        "po_number_raw": inv.po_number_raw,
+        "po_id": inv.po_id,
+        "po_number": inv.purchase_order.po_number if inv.purchase_order else None,
+        "po_match_type": inv.po_match_type,
+        "source_type": inv.source_type,
+        "extraction_method": inv.extraction_method,
+        "decision": inv.decision,
+        "status": inv.status,
+        "is_duplicate": bool(inv.is_duplicate),
+        "duplicate_of_id": inv.duplicate_of_id,
+        "reviewed_by": inv.reviewed_by,
+        "review_comment": inv.review_comment,
+        "reviewed_at": inv.reviewed_at.isoformat() if inv.reviewed_at else None,
+        "created_at": inv.created_at.isoformat() if inv.created_at else None,
+        "lines": [
+            {
+                "line_no": li.line_no,
+                "description": li.description,
+                "quantity": float(li.quantity) if li.quantity is not None else None,
+                "unit_price": float(li.unit_price) if li.unit_price is not None else None,
+                "amount": float(li.amount) if li.amount is not None else None,
+            }
+            for li in (inv.lines or [])
+        ],
+    }
+
+
+def _serialize_run(run: ProcessingRun, db: Session, include_steps: bool = False) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "id": run.id,
+        "filename_original": run.filename_original,
+        "source": run.source,
+        "sample_id": run.sample_id,
+        "status": run.status,
+        "decision": run.decision,
+        "headline": run.headline,
+        "explanation": run.explanation,
+        "reasons": run.reasons or [],
+        "invoice_id": run.invoice_id,
+        "has_file": bool(run.file_path and Path(run.file_path).exists()),
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "started_at": run.started_at.isoformat() if run.started_at else None,
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "duration_ms": run.duration_ms,
+    }
+    if include_steps:
+        steps = (
+            db.query(RunStep)
+            .filter(RunStep.run_id == run.id)
+            .order_by(RunStep.seq.asc())
+            .all()
+        )
+        out["steps"] = [_serialize_step(s) for s in steps]
+
+        inv = db.query(Invoice).filter(Invoice.id == run.invoice_id).first() if run.invoice_id else None
+        out["invoice"] = _serialize_invoice_brief(inv) if inv else None
+
+        events = (
+            db.query(AuditEvent)
+            .filter(AuditEvent.run_id == run.id)
+            .order_by(AuditEvent.id.asc())
+            .all()
+        )
+        out["audit_events"] = [
+            {
+                "id": e.id,
+                "actor": e.actor,
+                "action": e.action,
+                "from_status": e.from_status,
+                "to_status": e.to_status,
+                "details": e.details or {},
+                "created_at": e.created_at.isoformat() if e.created_at else None,
+            }
+            for e in events
+        ]
+    return out
+
+
+@router.get("/samples")
+def list_samples():
+    return _load_manifest()
+
+
+@router.post("/runs", status_code=202)
+async def upload_and_run(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    raw_name = Path(file.filename or "invoice.pdf").name
+    content = await file.read()
+    if len(content) > MAX_UPLOAD_BYTES + 1024:
+        # Let intake stage still record an orderly rejection for oversized files,
+        # but guard memory against absurdly large payloads (> MAX + 10 MB).
+        if len(content) > MAX_UPLOAD_BYTES * 2:
+            raise HTTPException(status_code=413, detail="File too large")
+
+    tmp_path = INCOMING_DIR / f"{uuid.uuid4().hex}.upload"
+    tmp_path.write_bytes(content)
+
+    run = create_run(db, filename_original=raw_name, source="upload")
+    launch_run_async(run.id, tmp_path, raw_name)
+    return {"run_id": run.id, "status": run.status}
+
+
+@router.post("/runs/sample/{sample_id}", status_code=202)
+def run_sample(sample_id: str, db: Session = Depends(get_db)):
+    manifest = _load_manifest()
+    entry = next((m for m in manifest if m["id"] == sample_id), None)
+    if not entry:
+        raise HTTPException(status_code=404, detail=f"Sample '{sample_id}' not found")
+
+    src_pdf = SAMPLES_DIR / entry["file"]
+    if not src_pdf.exists():
+        raise HTTPException(status_code=404, detail="Sample PDF missing on disk")
+
+    fname = entry.get("upload_as", entry["file"])
+    tmp_path = INCOMING_DIR / f"{uuid.uuid4().hex}.pdf"
+    tmp_path.write_bytes(src_pdf.read_bytes())
+
+    run = create_run(db, filename_original=fname, source="sample", sample_id=sample_id)
+    launch_run_async(run.id, tmp_path, fname)
+    return {"run_id": run.id, "status": run.status}
+
+
+@router.get("/runs")
+def list_runs(
+    decision: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    q = db.query(ProcessingRun)
+    if decision:
+        q = q.filter(ProcessingRun.decision == decision)
+    if status:
+        q = q.filter(ProcessingRun.status == status)
+    runs = q.order_by(ProcessingRun.created_at.desc()).limit(limit).all()
+    return [_serialize_run(r, db, include_steps=False) for r in runs]
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str, db: Session = Depends(get_db)):
+    run = db.query(ProcessingRun).filter(ProcessingRun.id == run_id).first()
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return _serialize_run(run, db, include_steps=True)
+
+
+@router.get("/runs/{run_id}/file")
+def get_run_file(run_id: str, db: Session = Depends(get_db)):
+    run = db.query(ProcessingRun).filter(ProcessingRun.id == run_id).first()
+    if not run or not run.file_path:
+        raise HTTPException(status_code=404, detail="PDF file not available for this run")
+    p = Path(run.file_path)
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="PDF file not found on disk")
+    return FileResponse(p, media_type="application/pdf", filename=run.filename_original)
+
+
+@router.get("/runs/{run_id}/events")
+async def stream_run_events(
+    run_id: str,
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+):
+    """Server-Sent Events endpoint that tails persisted RunStep rows from SQLite.
+    Safe on reconnect and works identically for live runs and replaying completed runs.
+    """
+    with SessionLocal() as db:
+        exists = db.query(ProcessingRun.id).filter(ProcessingRun.id == run_id).first()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+    async def event_generator():
+        sent_state: Dict[int, str] = {}
+        event_counter = int(last_event_id) if (last_event_id and last_event_id.isdigit()) else 0
+
+        while True:
+            with SessionLocal() as db:
+                run = db.query(ProcessingRun).filter(ProcessingRun.id == run_id).first()
+                if not run:
+                    break
+                steps = (
+                    db.query(RunStep)
+                    .filter(RunStep.run_id == run_id)
+                    .order_by(RunStep.seq.asc())
+                    .all()
+                )
+                step_payloads = [_serialize_step(s) for s in steps]
+                run_status = run.status
+                done_payload = (
+                    {
+                        "run_id": run.id,
+                        "status": run.status,
+                        "decision": run.decision,
+                        "headline": run.headline,
+                        "explanation": run.explanation,
+                        "reasons": run.reasons or [],
+                        "invoice_id": run.invoice_id,
+                        "duration_ms": run.duration_ms,
+                    }
+                    if run_status in ("completed", "failed")
+                    else None
+                )
+
+            for sp in step_payloads:
+                sig = f"{sp['status']}|{sp['summary']}|{sp['duration_ms']}"
+                if sent_state.get(sp["seq"]) != sig:
+                    sent_state[sp["seq"]] = sig
+                    event_counter += 1
+                    yield f"id: {event_counter}\nevent: step\ndata: {json.dumps(sp)}\n\n"
+
+            if done_payload is not None:
+                event_counter += 1
+                yield f"id: {event_counter}\nevent: done\ndata: {json.dumps(done_payload)}\n\n"
+                break
+
+            await asyncio.sleep(0.2)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

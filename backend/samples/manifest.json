@@ -1,0 +1,85 @@
+[
+  {
+    "id": "happy_path",
+    "file": "01_northwind_INV-2026-0042.pdf",
+    "order": 1,
+    "title": "Happy path – Northwind Traders",
+    "scenario": "Clean machine-readable invoice, CGST+SGST shown separately, cites PO-2026-001. Total is 0.41% above PO – inside the 2% tolerance.",
+    "expected_decision": "AUTO_APPROVED",
+    "total": 233050.0
+  },
+  {
+    "id": "duplicate_renamed",
+    "file": "01_northwind_INV-2026-0042.pdf",
+    "upload_as": "Northwind_invoice_resent_FINAL.pdf",
+    "order": 2,
+    "title": "Edge – exact duplicate, renamed file",
+    "scenario": "Same PDF re-sent under a different filename. Caught by file fingerprint.",
+    "expected_decision": "REJECTED",
+    "requires": [
+      "happy_path"
+    ],
+    "total": 233050.0
+  },
+  {
+    "id": "duplicate_reformatted",
+    "file": "02_northwind_duplicate_reformatted.pdf",
+    "order": 3,
+    "title": "Edge – duplicate re-issued with reformatted number",
+    "scenario": "Vendor re-sends a 'reminder copy' with the number printed as 'INV 2026 0042'. Different file, same invoice – caught by normalised vendor + number.",
+    "expected_decision": "REJECTED",
+    "requires": [
+      "happy_path"
+    ],
+    "total": 233050.0
+  },
+  {
+    "id": "split_po_a",
+    "file": "03_apex_APX-1001_split_A.pdf",
+    "order": 4,
+    "title": "Edge – split PO, invoice 1 of 2",
+    "scenario": "First partial invoice against PO-2026-010 (₹1,00,000). IGST 18%. Fits the remaining balance → approved, PO becomes partially invoiced.",
+    "expected_decision": "AUTO_APPROVED",
+    "total": 60003.0
+  },
+  {
+    "id": "split_po_b",
+    "file": "04_apex_APX-1002_split_B.pdf",
+    "order": 5,
+    "title": "Edge – split PO, invoice 2 of 2 over-bills",
+    "scenario": "Second invoice against the same PO. Checked against the *remaining* balance (not the PO total) – exceeds it by 12.5%, beyond tolerance → human review.",
+    "expected_decision": "NEEDS_REVIEW",
+    "requires": [
+      "split_po_a"
+    ],
+    "total": 44999.3
+  },
+  {
+    "id": "scanned_implied_po",
+    "file": "05_bluestone_scanned_no_po.pdf",
+    "order": 6,
+    "title": "Edge – scanned invoice, no PO reference",
+    "scenario": "Image-only PDF (no text layer) with GST embedded in prices and no PO number. Requires OCR; PO is inferred from the vendor's only open PO.",
+    "expected_decision": "AUTO_APPROVED",
+    "total": 72500.0,
+    "note": "Needs Tesseract or an LLM key; otherwise the run is routed to review as unreadable."
+  },
+  {
+    "id": "unapproved_vendor",
+    "file": "06_globex_unapproved_vendor.pdf",
+    "order": 7,
+    "title": "Edge – vendor not on approved list",
+    "scenario": "Well-formed invoice from a vendor that is not in the approved-vendor master.",
+    "expected_decision": "REJECTED",
+    "total": 118000.0
+  },
+  {
+    "id": "missing_fields",
+    "file": "07_contoso_missing_invoice_number.pdf",
+    "order": 8,
+    "title": "Edge – missing invoice number",
+    "scenario": "Invoice has no invoice number. Cannot be paid or de-duplicated safely.",
+    "expected_decision": "NEEDS_REVIEW",
+    "total": 14160.0
+  }
+]
