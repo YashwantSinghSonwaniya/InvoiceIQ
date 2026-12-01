@@ -78,7 +78,7 @@ LLM_ENABLED = _bool("LLM_ENABLED", True) and bool(GEMINI_API_KEY)
 # Startup & demo behaviour
 AUTO_SEED_DEMO = _bool("AUTO_SEED_DEMO", True)
 DEMO_MODE = _bool("DEMO_MODE", True)
-DEMO_KEY = os.getenv("DEMO_KEY", "")  # if set, required for /api/admin/reset-demo
+DEMO_KEY = os.getenv("DEMO_KEY", "").strip()  # if set, required for /api/admin/reset-demo
 ALLOW_DESTRUCTIVE_RESET = _bool("ALLOW_DESTRUCTIVE_RESET", False)
 # Minimum time a stage stays visible in the live view. Only delays *publishing*
 # the next stage; the real measured duration of every stage is stored and shown.

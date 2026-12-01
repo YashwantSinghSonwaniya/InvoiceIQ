@@ -68,7 +68,7 @@ PURCHASE_ORDERS = [
 ]
 
 
-def seed(session) -> None:
+def seed(session, commit: bool = True) -> None:
     """Idempotent seed: inserts missing reference vendors and POs without duplicating."""
     by_key = {}
     inserted_vendors = 0
@@ -113,22 +113,32 @@ def seed(session) -> None:
                 details={"vendors": inserted_vendors, "purchase_orders": inserted_pos},
             )
         )
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
 
 
 def reset_demo_data() -> None:
-    """Clear transactional & demo rows in FK-safe order and reseed without dropping schema."""
+    """Clear transactional & demo rows in FK-safe order and reseed inside a single
+    atomic transaction without dropping tables or touching schema/alembic_version.
+    """
     with SessionLocal() as session:
-        session.query(AuditEvent).delete()
-        session.query(InvoiceLine).delete()
-        session.query(Invoice).delete()
-        session.query(RunStep).delete()
-        session.query(ProcessingRun).delete()
-        session.query(PurchaseOrder).delete()
-        session.query(Vendor).delete()
-        session.query(ExtractionCache).delete()
-        session.commit()
-        seed(session)
+        try:
+            session.query(AuditEvent).delete()
+            session.query(InvoiceLine).delete()
+            session.query(Invoice).delete()
+            session.query(RunStep).delete()
+            session.query(ProcessingRun).delete()
+            session.query(PurchaseOrder).delete()
+            session.query(Vendor).delete()
+            session.query(ExtractionCache).delete()
+            session.flush()
+            seed(session, commit=False)
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
 
 
 def reset_database() -> None:

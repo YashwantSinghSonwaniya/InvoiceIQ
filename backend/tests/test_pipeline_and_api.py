@@ -775,5 +775,40 @@ def test_spa_path_traversal_guard():
     assert "fastapi>=" not in resp.text
 
 
+def test_reset_demo_data_atomic_preserves_schema_and_rolls_back_on_failure():
+    """Verify reset_demo_data() preserves schema/tables, reseeds all 5 vendors & 6 POs,
+    and rolls back completely if seeding fails mid-transaction (never leaves DB half-empty).
+    """
+    from sqlalchemy import inspect
+
+    client = TestClient(app)
+    entry = next(s for s in client.get("/api/samples").json() if s["id"] == "happy_path")
+    pdf = SAMPLES_DIR / entry["file"]
+    with SessionLocal() as db:
+        run = create_run(db, entry["file"], source="sample", sample_id="happy_path")
+    execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+
+    tables_before = sorted(inspect(engine).get_table_names())
+
+    # 1. Simulate a failure inside seed() during reset_demo_data() -> full rollback preserves data
+    with patch("app.seed.seed", side_effect=RuntimeError("simulated seed failure")):
+        with pytest.raises(RuntimeError, match="simulated seed failure"):
+            reset_demo_data()
+
+    with SessionLocal() as db:
+        assert db.query(Vendor).count() == 5
+        assert db.query(PurchaseOrder).count() == 6
+        assert db.query(ProcessingRun).count() == 1
+        assert db.query(Invoice).count() == 1
+
+    # 2. Normal reset_demo_data() clears runs/invoices, preserves all tables, reseeds 5 vendors & 6 POs
+    reset_demo_data()
+
+    assert sorted(inspect(engine).get_table_names()) == tables_before
+    with SessionLocal() as db:
+        assert db.query(Vendor).count() == 5
+        assert db.query(PurchaseOrder).count() == 6
+        assert db.query(ProcessingRun).count() == 0
+        assert db.query(Invoice).count() == 0
 
 
