@@ -26,6 +26,7 @@ function Shell() {
   const [toasts, setToasts] = useState([]);
   const [health, setHealth] = useState(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [demoKeyInput, setDemoKeyInput] = useState("");
   const [resetting, setResetting] = useState(false);
   const navigate = useNavigate();
 
@@ -48,14 +49,21 @@ function Shell() {
   }, []);
 
   const handleReset = async () => {
+    const key = demoKeyInput.trim();
+    if (!key) {
+      notify("Enter the server DEMO_KEY to authorize a demo reset.", "warning");
+      return;
+    }
     setResetting(true);
     try {
-      await resetDemoData();
+      await resetDemoData(key);
+      setDemoKeyInput("");
       setConfirmReset(false);
       notify("Demo database reset and reseeded cleanly.", "success");
       navigate("/");
       window.location.reload();
     } catch (e) {
+      setDemoKeyInput("");
       notify(extractErrorMessage(e, "Reset failed"), "error");
     } finally {
       setResetting(false);
@@ -114,7 +122,7 @@ function Shell() {
             </div>
           </div>
 
-          {health?.demo_mode && (
+          {health?.reset_enabled && (
             <div className="reset-box">
               {!confirmReset ? (
                 <button
@@ -126,7 +134,23 @@ function Shell() {
                 </button>
               ) : (
                 <div className="reset-confirm">
-                  <span>Clear runs & reseed?</span>
+                  <span>Enter DEMO_KEY to reset:</span>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={demoKeyInput}
+                    onChange={(e) => setDemoKeyInput(e.target.value)}
+                    placeholder="X-Demo-Key"
+                    style={{
+                      width: "100%",
+                      padding: "5px 7px",
+                      borderRadius: 5,
+                      border: "1px solid rgba(255,255,255,0.25)",
+                      background: "rgba(15,23,42,0.7)",
+                      color: "#fff",
+                      fontSize: 12,
+                    }}
+                  />
                   <div className="btn-row">
                     <button
                       type="button"
@@ -139,7 +163,10 @@ function Shell() {
                     <button
                       type="button"
                       className="btn btn-ghost-dark btn-xs"
-                      onClick={() => setConfirmReset(false)}
+                      onClick={() => {
+                        setDemoKeyInput("");
+                        setConfirmReset(false);
+                      }}
                     >
                       Cancel
                     </button>

@@ -90,7 +90,8 @@ export function Dashboard({ notify }) {
           </div>
           <div className="kpi-val num">{stats?.auto_approval_rate ?? 0}%</div>
           <div className="kpi-sub">
-            {stats?.auto_approved ?? 0} auto-approved · {stats?.rejected ?? 0} rejected
+            {stats?.auto_approved ?? 0} auto · {stats?.needs_review_historical_runs ?? 0} review ·{" "}
+            {stats?.rejected_runs ?? 0} rejected (runs)
           </div>
         </div>
 

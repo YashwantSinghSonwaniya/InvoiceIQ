@@ -78,10 +78,11 @@ if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
     def serve_spa(full_path: str):
         if full_path.startswith("api"):
             raise HTTPException(status_code=404, detail="API endpoint not found")
-        candidate = FRONTEND_DIST / full_path
-        if candidate.is_file():
+        dist_root = FRONTEND_DIST.resolve()
+        candidate = (dist_root / full_path).resolve()
+        if candidate.is_relative_to(dist_root) and candidate.is_file():
             return FileResponse(candidate)
-        return FileResponse(FRONTEND_DIST / "index.html")
+        return FileResponse(dist_root / "index.html")
 else:
     @app.get("/")
     def root():

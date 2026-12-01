@@ -41,10 +41,31 @@ def _serialize_step(s: RunStep) -> Dict[str, Any]:
     }
 
 
-def _serialize_invoice_brief(inv: Invoice) -> Dict[str, Any]:
+def _resolve_run_pdf_path(run: ProcessingRun) -> Optional[Path]:
+    """Return the PDF path on disk, falling back to the bundled sample PDF for sample runs
+    when ephemeral upload storage (e.g. Render free tier) has been reset across restarts.
+    """
+    if run.file_path:
+        p = Path(run.file_path)
+        if p.is_file():
+            return p
+    if run.source == "sample" and run.sample_id:
+        entry = next((m for m in _load_manifest() if m.get("id") == run.sample_id), None)
+        if entry and entry.get("file"):
+            sample_path = SAMPLES_DIR / entry["file"]
+            if sample_path.is_file():
+                return sample_path
+    return None
+
+
+def _serialize_invoice_brief(
+    inv: Invoice,
+    filename_original: Optional[str] = None,
+) -> Dict[str, Any]:
     return {
         "id": inv.id,
         "run_id": inv.run_id,
+        "filename_original": filename_original,
         "vendor_id": inv.vendor_id,
         "vendor_name": inv.vendor.name if inv.vendor else inv.vendor_name_raw,
         "vendor_name_raw": inv.vendor_name_raw,
@@ -122,7 +143,7 @@ def _serialize_run(
         "explanation": run.explanation,
         "reasons": run.reasons or [],
         "invoice_id": run.invoice_id,
-        "has_file": bool(run.file_path and Path(run.file_path).exists()),
+        "has_file": _resolve_run_pdf_path(run) is not None,
         "created_at": run.created_at.isoformat() if run.created_at else None,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
@@ -139,7 +160,11 @@ def _serialize_run(
 
         if inv is None and run.invoice_id:
             inv = db.query(Invoice).filter(Invoice.id == run.invoice_id).first()
-        out["invoice"] = _serialize_invoice_brief(inv) if inv else None
+        out["invoice"] = (
+            _serialize_invoice_brief(inv, filename_original=run.filename_original)
+            if inv
+            else None
+        )
 
         events = (
             db.query(AuditEvent)
@@ -243,10 +268,10 @@ def get_run(run_id: str, db: Session = Depends(get_db)):
 @router.get("/runs/{run_id}/file")
 def get_run_file(run_id: str, db: Session = Depends(get_db)):
     run = db.query(ProcessingRun).filter(ProcessingRun.id == run_id).first()
-    if not run or not run.file_path:
+    if not run:
         raise HTTPException(status_code=404, detail="PDF file not available for this run")
-    p = Path(run.file_path)
-    if not p.exists():
+    p = _resolve_run_pdf_path(run)
+    if p is None:
         raise HTTPException(status_code=404, detail="PDF file not found on disk")
     return FileResponse(p, media_type="application/pdf", filename=run.filename_original)
 

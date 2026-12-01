@@ -79,6 +79,9 @@ export function ReviewQueue({ notify }) {
                   <div className="decision-badges">
                     <StatusBadge value={inv.status} />
                     <span className="mono muted-sm">Invoice #{inv.id}</span>
+                    {inv.filename_original && (
+                      <span className="chip">{inv.filename_original}</span>
+                    )}
                     {inv.po_number && <span className="chip">PO: {inv.po_number}</span>}
                   </div>
                   <h3>

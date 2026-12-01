@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import AuditEvent, Invoice
+from app.models import AuditEvent, Invoice, ProcessingRun
 from app.routers.runs import _serialize_invoice_brief
 from app.schemas import ReviewRequest
 from app.services.invoice_state import archive_invoice, review_invoice
@@ -27,7 +27,19 @@ def list_invoices(
     if status:
         q = q.filter(Invoice.status == status)
     rows = q.order_by(Invoice.id.desc()).all()
-    return [_serialize_invoice_brief(inv) for inv in rows]
+    run_ids = {inv.run_id for inv in rows if inv.run_id}
+    fname_map = {}
+    if run_ids:
+        for rid, fname in (
+            db.query(ProcessingRun.id, ProcessingRun.filename_original)
+            .filter(ProcessingRun.id.in_(run_ids))
+            .all()
+        ):
+            fname_map[rid] = fname
+    return [
+        _serialize_invoice_brief(inv, filename_original=fname_map.get(inv.run_id))
+        for inv in rows
+    ]
 
 
 @router.get("/{invoice_id}")
@@ -35,7 +47,14 @@ def get_invoice(invoice_id: int, db: Session = Depends(get_db)):
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    data = _serialize_invoice_brief(inv)
+    run_fname = (
+        db.query(ProcessingRun.filename_original)
+        .filter(ProcessingRun.id == inv.run_id)
+        .scalar()
+        if inv.run_id
+        else None
+    )
+    data = _serialize_invoice_brief(inv, filename_original=run_fname)
     events = (
         db.query(AuditEvent)
         .filter(AuditEvent.invoice_id == inv.id)

@@ -48,20 +48,22 @@ export function Analytics({ notify }) {
       <section className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-top">
-            <span>Total Runs</span>
+            <span>Completed Runs</span>
           </div>
           <div className="kpi-val num">{stats?.total_runs ?? 0}</div>
           <div className="kpi-sub">
-            {stats?.auto_approved ?? 0} auto · {stats?.needs_review ?? 0} review ·{" "}
-            {stats?.rejected ?? 0} rejected
+            {stats?.auto_approved ?? 0} auto · {stats?.needs_review_historical_runs ?? 0} review ·{" "}
+            {stats?.rejected_runs ?? 0} rejected (initial run decisions)
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-top">
-            <span>Straight-Through Rate</span>
+            <span>Auto-Approval Rate</span>
           </div>
           <div className="kpi-val num">{stats?.auto_approval_rate ?? 0}%</div>
-          <div className="kpi-sub">Zero-touch automated approvals</div>
+          <div className="kpi-sub">
+            Auto-approved runs / completed runs ({stats?.open_exceptions ?? 0} open exceptions)
+          </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-top">

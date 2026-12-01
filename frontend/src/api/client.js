@@ -45,8 +45,12 @@ export const submitReview = (invoiceId, payload) =>
 export const archiveInvoice = (invoiceId) =>
   api.post(`/api/invoices/${invoiceId}/archive`).then((r) => r.data);
 
-export const resetDemoData = () =>
-  api.post("/api/admin/reset-demo").then((r) => r.data);
+export const resetDemoData = (demoKey) =>
+  api
+    .post("/api/admin/reset-demo", null, {
+      headers: demoKey ? { "X-Demo-Key": demoKey } : {},
+    })
+    .then((r) => r.data);
 
 export const runFileUrl = (runId) => `${API_BASE}/api/runs/${runId}/file`;
 export const runEventsUrl = (runId) => `${API_BASE}/api/runs/${runId}/events`;

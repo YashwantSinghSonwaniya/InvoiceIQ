@@ -86,6 +86,9 @@ export function Invoices({ notify }) {
                 <tr key={inv.id}>
                   <td className="mono">
                     <strong>{inv.invoice_number || "—"}</strong>
+                    {inv.filename_original && (
+                      <div className="muted-xs">{inv.filename_original}</div>
+                    )}
                   </td>
                   <td>{inv.vendor_name || "—"}</td>
                   <td>{formatDate(inv.invoice_date)}</td>

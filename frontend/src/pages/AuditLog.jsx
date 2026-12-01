@@ -60,10 +60,17 @@ export function AuditLog({ notify }) {
                   </td>
                   <td className="mono">{ev.action}</td>
                   <td>
-                    {ev.invoice_number ? (
+                    {ev.invoice_number || ev.invoice_id || ev.filename_original ? (
                       <>
-                        <strong className="mono">{ev.invoice_number}</strong>
-                        <div className="muted-xs">{ev.vendor_name}</div>
+                        <strong className="mono">
+                          {ev.invoice_number ||
+                            (ev.invoice_id ? `Invoice #${ev.invoice_id}` : ev.filename_original)}
+                        </strong>
+                        {ev.vendor_name && <div className="muted-xs">{ev.vendor_name}</div>}
+                        {ev.filename_original &&
+                          (ev.invoice_number || ev.invoice_id) && (
+                            <div className="muted-xs">{ev.filename_original}</div>
+                          )}
                       </>
                     ) : (
                       <span className="muted-sm">—</span>

@@ -653,4 +653,127 @@ def test_human_rejection_reflected_in_runs_dashboard_and_audit():
         assert "human_reject" in actions
 
 
+# ---------------------------------------------------------------------------
+# 9. Audit fixes regression tests (H-1, H-2, M-1, M-2, M-3, L-1)
+# ---------------------------------------------------------------------------
+def test_filename_propagation_and_audit_identity_when_invoice_number_missing():
+    """H-1 & H-2: filename_original appears on /api/invoices, /api/invoices/{id},
+    and /api/audit-events even when invoice_number is missing (Contoso sample).
+    """
+    client = TestClient(app)
+    entry = next(s for s in client.get("/api/samples").json() if s["id"] == "missing_fields")
+    pdf = SAMPLES_DIR / entry["file"]
+    with SessionLocal() as db:
+        run = create_run(db, entry["file"], source="sample", sample_id="missing_fields")
+    done = execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+
+    # /api/invoices list & detail carry filename_original
+    invs = client.get("/api/invoices").json()
+    assert len(invs) == 1
+    assert invs[0]["invoice_number"] is None
+    assert invs[0]["filename_original"] == entry["file"]
+
+    inv_detail = client.get(f"/api/invoices/{invs[0]['id']}").json()
+    assert inv_detail["filename_original"] == entry["file"]
+
+    # /api/audit-events carries invoice_id, vendor_name, AND filename_original
+    events = client.get("/api/audit-events", params={"run_id": done.id}).json()
+    assert len(events) >= 1
+    ev = events[0]
+    assert ev["invoice_id"] == invs[0]["id"]
+    assert ev["invoice_number"] is None
+    assert ev["vendor_name"] == "Contoso Stationers"
+    assert ev["filename_original"] == entry["file"]
+
+
+def test_sample_pdf_preview_fallback_when_upload_missing():
+    """M-2: Sample runs still preview their PDF via bundled SAMPLES_DIR when ephemeral
+    upload file_path is absent (e.g. after Render container restart).
+    """
+    client = TestClient(app)
+    entry = next(s for s in client.get("/api/samples").json() if s["id"] == "happy_path")
+    pdf = SAMPLES_DIR / entry["file"]
+    with SessionLocal() as db:
+        run = create_run(db, entry["file"], source="sample", sample_id="happy_path")
+    done = execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+
+    # Simulate ephemeral container restart: point file_path to a non-existent upload path
+    with SessionLocal() as db:
+        r = db.query(ProcessingRun).filter_by(id=done.id).first()
+        r.file_path = "/tmp/nonexistent_ephemeral_upload.pdf"
+        db.commit()
+
+    run_json = client.get(f"/api/runs/{done.id}").json()
+    assert run_json["has_file"] is True
+
+    file_resp = client.get(f"/api/runs/{done.id}/file")
+    assert file_resp.status_code == 200
+    assert file_resp.headers["content-type"].startswith("application/pdf")
+    assert file_resp.content.startswith(b"%PDF")
+
+
+def test_demo_reset_fails_closed_without_demo_key():
+    """M-3: /api/admin/reset-demo must fail closed (403) when DEMO_KEY is unset or wrong,
+    and succeed (200) only when DEMO_KEY is configured and matches X-Demo-Key header.
+    """
+    client = TestClient(app)
+
+    # Unset DEMO_KEY -> fail closed (403) and health reports reset_enabled=False
+    with patch("app.routers.reference.DEMO_MODE", True), patch("app.routers.reference.DEMO_KEY", ""):
+        assert client.get("/api/health").json()["reset_enabled"] is False
+        r_no_cfg = client.post("/api/admin/reset-demo", headers={"X-Demo-Key": "anything"})
+        assert r_no_cfg.status_code == 403
+
+    # Configured DEMO_KEY -> wrong/missing header returns 403; matching header returns 200
+    with patch("app.routers.reference.DEMO_MODE", True), patch("app.routers.reference.DEMO_KEY", "secret-demo-token"):
+        assert client.get("/api/health").json()["reset_enabled"] is True
+        assert client.post("/api/admin/reset-demo").status_code == 403
+        assert client.post("/api/admin/reset-demo", headers={"X-Demo-Key": "wrong"}).status_code == 403
+        ok = client.post("/api/admin/reset-demo", headers={"X-Demo-Key": "secret-demo-token"})
+        assert ok.status_code == 200
+
+
+def test_analytics_auto_approval_rate_strictly_run_based():
+    """M-1: Auto-approval rate is strictly auto_approved_runs / completed_runs
+    and does NOT count human-approved invoices as auto-approved.
+    """
+    client = TestClient(app)
+    samples = client.get("/api/samples").json()
+
+    with patch("app.pipeline.stages.is_llm_configured", return_value=False), \
+         patch("app.extractors.llm.is_llm_configured", return_value=False):
+        for sid in ("split_po_a", "split_po_b"):
+            entry = next(s for s in samples if s["id"] == sid)
+            pdf = SAMPLES_DIR / entry["file"]
+            with SessionLocal() as db:
+                run = create_run(db, entry["file"], source="sample", sample_id=sid)
+            execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+
+    # Approve split_po_b manually
+    q = client.get("/api/invoices", params={"status": "needs_review"}).json()
+    assert len(q) == 1
+    assert client.post(
+        f"/api/invoices/{q[0]['id']}/review",
+        json={"action": "approve", "comment": "Approved by finance lead", "reviewer": "Lead"},
+    ).status_code == 200
+
+    stats = client.get("/api/analytics/summary").json()
+    assert stats["total_runs"] == 2
+    assert stats["auto_approved"] == 1
+    assert stats["needs_review_historical_runs"] == 1
+    assert stats["rejected_runs"] == 0
+    assert stats["auto_approval_rate"] == 50.0  # 1/2, NOT 100% despite human approval
+    assert stats["human_approved"] == 1
+    assert stats["open_exceptions"] == 0
+
+
+def test_spa_path_traversal_guard():
+    """L-1: Attempting path traversal against SPA fallback must not escape FRONTEND_DIST."""
+    client = TestClient(app)
+    resp = client.get("/..%2F..%2Fbackend/requirements.txt")
+    # Either returns 200 SPA index.html (never requirements.txt contents) or 404
+    assert "fastapi>=" not in resp.text
+
+
+
 

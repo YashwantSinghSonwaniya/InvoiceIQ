@@ -1,6 +1,7 @@
 """Reference data (vendors, purchase orders), audit trail, analytics, health, and demo reset."""
 from __future__ import annotations
 
+import hmac
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -11,7 +12,7 @@ from app.analytics import get_analytics_summary
 from app.config import DEMO_KEY, DEMO_MODE, LLM_MODEL, TOLERANCE_ABS, TOLERANCE_PCT
 from app.database import engine, get_db
 from app.extractors.llm import is_llm_configured
-from app.models import AuditEvent, Invoice, PurchaseOrder, Vendor
+from app.models import AuditEvent, Invoice, ProcessingRun, PurchaseOrder, Vendor
 from app.pipeline.stages import is_tesseract_available
 from app.seed import reset_demo_data
 from app.services.invoice_state import compute_po_metrics
@@ -86,10 +87,21 @@ def list_audit_events(
                 "vendor_name": inv.vendor.name if inv.vendor else inv.vendor_name_raw,
             }
 
+    run_ids = {e.run_id for e in events if e.run_id}
+    run_fname_map = {}
+    if run_ids:
+        for rid, fname in (
+            db.query(ProcessingRun.id, ProcessingRun.filename_original)
+            .filter(ProcessingRun.id.in_(run_ids))
+            .all()
+        ):
+            run_fname_map[rid] = fname
+
     return [
         {
             "id": e.id,
             "run_id": e.run_id,
+            "filename_original": run_fname_map.get(e.run_id) if e.run_id else None,
             "invoice_id": e.invoice_id,
             "invoice_number": inv_map.get(e.invoice_id, {}).get("invoice_number") if e.invoice_id else None,
             "vendor_name": inv_map.get(e.invoice_id, {}).get("vendor_name") if e.invoice_id else None,
@@ -124,6 +136,7 @@ def health(db: Session = Depends(get_db)):
         "llm_model": LLM_MODEL if is_llm_configured() else None,
         "ocr_available": is_tesseract_available(),
         "demo_mode": DEMO_MODE,
+        "reset_enabled": bool(DEMO_MODE and DEMO_KEY),
         "policy": {
             "tolerance_pct": float(TOLERANCE_PCT),
             "tolerance_abs": float(TOLERANCE_ABS),
@@ -133,9 +146,13 @@ def health(db: Session = Depends(get_db)):
 
 @router.post("/admin/reset-demo")
 def reset_demo(x_demo_key: Optional[str] = Header(default=None)):
-    if not DEMO_MODE:
-        raise HTTPException(status_code=403, detail="Demo reset is disabled outside DEMO_MODE")
-    if DEMO_KEY and x_demo_key != DEMO_KEY:
-        raise HTTPException(status_code=403, detail="Invalid X-Demo-Key")
+    """Fail-closed demo reset: requires DEMO_MODE=true AND a non-empty server DEMO_KEY."""
+    if not DEMO_MODE or not DEMO_KEY:
+        raise HTTPException(
+            status_code=403,
+            detail="Demo reset is disabled (requires DEMO_MODE=true and server DEMO_KEY configured).",
+        )
+    if not x_demo_key or not hmac.compare_digest(x_demo_key, DEMO_KEY):
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Demo-Key header.")
     reset_demo_data()
     return {"status": "reset", "message": "Demo database reseeded cleanly"}
