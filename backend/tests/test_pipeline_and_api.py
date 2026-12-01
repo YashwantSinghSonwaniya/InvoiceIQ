@@ -498,3 +498,95 @@ Payment within 21 days of the invoice date.
     finally:
         pdf.unlink(missing_ok=True)
 
+
+# ---------------------------------------------------------------------------
+# 8. Scanned PDF Vision OCR: success, API failure, and malformed JSON
+# ---------------------------------------------------------------------------
+def test_scanned_pdf_vision_success_end_to_end():
+    """Full 12-stage pipeline on image-only scanned PDF with Vision LLM succeeding."""
+    vision_extracted = ExtractedInvoice(
+        vendor_name="BLUESTONE LOGISTICS LLP",
+        vendor_gstin="27AAJFB9012M1ZQ",
+        invoice_number="BLL-1187",
+        invoice_date="28/11/2026",
+        due_date="28/12/2026",
+        po_number=None,
+        currency="Rs.",  # verify normalization to INR
+        subtotal=72500.0,
+        tax_total=11059.32,
+        total=72500.0,
+        tax_inclusive=True,
+        line_items=[
+            {"line_no": 1, "description": "Freight Delhi to Mumbai", "quantity": 1, "unit_price": 48000.0, "amount": 48000.0},
+            {"line_no": 2, "description": "Warehousing, Nov 2026", "quantity": 350, "unit_price": 70.0, "amount": 24500.0},
+        ],
+    )
+    pdf = SAMPLES_DIR / "05_bluestone_scanned_no_po.pdf"
+    with patch("app.pipeline.stages.is_tesseract_available", return_value=False), \
+         patch("app.pipeline.stages.is_llm_configured", return_value=True), \
+         patch("app.pipeline.stages.extract_with_llm", return_value=(vision_extracted, None)):
+        with SessionLocal() as db:
+            run = create_run(db, pdf.name, source="sample", sample_id="scanned_implied_po")
+        done = execute_run_sync(run.id, pdf, pdf.name, pace_ms=0)
+
+    assert done.status == "completed"
+    assert done.decision == "AUTO_APPROVED"
+    with SessionLocal() as db:
+        inv = db.query(Invoice).filter_by(id=done.invoice_id).first()
+        assert inv.source_type == "vision"
+        assert inv.extraction_method == "llm"
+        assert inv.currency == "INR"
+        assert inv.po_match_type == "inferred"
+        assert inv.purchase_order.po_number == "PO-2026-011"
+        assert inv.total == Decimal("72500.00")
+        assert len(inv.lines) == 2
+
+
+def test_scanned_pdf_vision_api_failure_reports_r09_and_none_extractor():
+    """When Vision LLM returns 503 on a scanned PDF, Stage 3 must set extraction_method='none'
+    and emit R09 EXTRACTION_FAILED (not R04 CRITICAL_MISSING or Extractor: RULES).
+    """
+    pdf = SAMPLES_DIR / "05_bluestone_scanned_no_po.pdf"
+    err_msg = "Gemini HTTP 503 (UNAVAILABLE): High demand"
+    with patch("app.pipeline.stages.is_tesseract_available", return_value=False), \
+         patch("app.pipeline.stages.is_llm_configured", return_value=True), \
+         patch("app.pipeline.stages.extract_with_llm", return_value=(None, err_msg)):
+        with SessionLocal() as db:
+            run = create_run(db, pdf.name, source="sample", sample_id="scanned_implied_po")
+        done = execute_run_sync(run.id, pdf, pdf.name, pace_ms=0)
+
+    assert done.status == "completed"
+    assert done.decision == "NEEDS_REVIEW"
+    rule_ids = {r["rule_id"] for r in done.reasons}
+    codes = {r["code"] for r in done.reasons}
+    assert "R09" in rule_ids
+    assert "EXTRACTION_FAILED" in codes
+    assert "R04" not in rule_ids  # must not blame vendor for an API outage
+
+    with SessionLocal() as db:
+        inv = db.query(Invoice).filter_by(id=done.invoice_id).first()
+        assert inv.source_type == "vision"
+        assert inv.extraction_method == "none"
+
+
+def test_scanned_pdf_vision_malformed_json_handled_cleanly():
+    """Malformed JSON returned by Gemini HTTP 200 must never crash the pipeline."""
+    from unittest.mock import MagicMock
+    from app.extractors.llm import extract_with_llm
+
+    bad_resp = MagicMock()
+    bad_resp.status_code = 200
+    bad_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "{not-valid-json"}]}}]
+    }
+
+    with patch("app.extractors.llm.is_llm_configured", return_value=True), \
+         patch("app.extractors.llm.GEMINI_API_KEY", "dummy-test-key"), \
+         patch("app.extractors.llm._candidate_models", return_value=["gemini-3.5-flash-lite"]), \
+         patch("httpx.Client.post", return_value=bad_resp):
+        ext, err = extract_with_llm(raw_text="", page_images_png=[b"\xff\xd8\xff\xe0fakejpeg"], db=None)
+        assert ext is None
+        assert err is not None
+        assert "dummy-test-key" not in err
+
+

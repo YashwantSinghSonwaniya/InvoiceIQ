@@ -68,11 +68,11 @@ LLM_FALLBACK_MODELS = [
     m.strip()
     for m in os.getenv(
         "LLM_FALLBACK_MODELS",
-        "gemini-3.8-flash,gemini-3.1-flash-lite,gemini-flash-latest",
+        "gemini-flash-lite-latest,gemini-3.8-flash,gemini-3.1-flash-lite,gemini-flash-latest",
     ).split(",")
     if m.strip()
 ]
-LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "20"))
 LLM_ENABLED = _bool("LLM_ENABLED", True) and bool(GEMINI_API_KEY)
 
 # Startup & demo behaviour

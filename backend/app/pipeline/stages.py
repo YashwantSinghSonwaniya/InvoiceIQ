@@ -147,11 +147,14 @@ def stage_text_layer(ctx: PipelineContext, _db) -> StageResult:
             },
         )
 
-    # Scanned / image-only PDF: render pages for OCR and/or Vision LLM
+    # Scanned / image-only PDF: render pages as compact 180 DPI JPEGs for OCR / Vision LLM
     images: List[bytes] = []
     for page in doc[:3]:
-        pix = page.get_pixmap(dpi=250)
-        images.append(pix.tobytes("png"))
+        pix = page.get_pixmap(dpi=180)
+        img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        images.append(buf.getvalue())
     doc.close()
     ctx.page_images_png = images
 
@@ -304,10 +307,20 @@ def stage_extract(ctx: PipelineContext, db) -> StageResult:
             },
         )
 
+    ctx.extraction_method = "none"
+    err_detail = llm_err or "No text or Vision AI extraction succeeded"
+    ctx.add_finding(
+        "R09",
+        "fail",
+        "EXTRACTION_FAILED",
+        f"Document extraction failed ({err_detail}). Routed to human review — please retry or inspect the PDF manually.",
+        {"source_type": ctx.source_type, "llm_error": llm_err},
+    )
     return StageResult(
         "failed",
-        "No structured fields could be extracted from document",
-        details={"method": "none", "llm_error": llm_err},
+        f"Extraction failed — {err_detail[:120]}",
+        details={"method": "none", "source_type": ctx.source_type, "llm_error": llm_err},
+        terminal=True,
     )
 
 
@@ -336,7 +349,11 @@ def stage_normalize(ctx: PipelineContext, _db) -> StageResult:
     norm.due_date = parse_date(ext.due_date)
     norm.po_number = normalize_text(ext.po_number).strip() if ext.po_number else None
     norm.po_number_norm = normalize_po_number(norm.po_number)
-    norm.currency = (ext.currency or DEFAULT_CURRENCY).upper()
+    raw_cur = (ext.currency or DEFAULT_CURRENCY).strip().upper()
+    if raw_cur in {"RS", "RS.", "₹", "RUPEES", "INR"}:
+        norm.currency = "INR"
+    else:
+        norm.currency = raw_cur[:8] or DEFAULT_CURRENCY
     norm.subtotal = to_money(ext.subtotal)
     norm.discount = to_money(ext.discount) or Decimal("0.00")
     norm.taxable_amount = to_money(ext.taxable_amount)

@@ -2,14 +2,16 @@
 
 Uses httpx directly against the Gemini generateContent endpoint with the
 `x-goog-api-key` header (never in query strings), `responseMimeType='application/json'`,
-and a strict JSON schema. Supports automatic model fallback on transient 503/429
-spikes and caches results in the DB by file SHA-256.
+and a strict JSON schema. Supports automatic model fallback and brief backoff on
+transient 503/429 spikes, auto-detects JPEG/PNG MIME types for scanned pages, and
+caches successful results in the DB by file SHA-256.
 """
 from __future__ import annotations
 
 import base64
 import json
 import logging
+import time
 from typing import List, Optional, Tuple
 
 import httpx
@@ -31,6 +33,7 @@ SYSTEM_PROMPT = (
     "that explicitly appear on the invoice. NEVER invent, guess, or calculate missing "
     "values — return null if a field is absent. Keep `subtotal` (pre-discount), "
     "`discount` (positive number), and `taxable_amount` distinct when shown. "
+    "Use 3-letter ISO currency codes (e.g. 'INR' for ₹/Rs.). "
     "Extract all line items accurately. For populated fields, include a short verbatim "
     "quote in `evidence`. Return valid JSON matching the schema."
 )
@@ -96,6 +99,14 @@ def _candidate_models() -> List[str]:
     return seen
 
 
+def _detect_image_mime(img_bytes: bytes) -> str:
+    if img_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if img_bytes.startswith(b"\x89PNG"):
+        return "image/png"
+    return "image/png"
+
+
 def _sanitize_error(resp: httpx.Response) -> str:
     """Return a short, secret-free error summary from a Gemini HTTP response."""
     try:
@@ -135,11 +146,16 @@ def extract_with_llm(
 
     parts = []
     if page_images_png:
-        parts.append({"text": "Extract invoice fields from these scanned invoice page image(s)."})
+        parts.append({
+            "text": (
+                "Extract all invoice fields, tax details, and line items from these "
+                "scanned invoice page image(s). Return valid JSON matching the schema."
+            )
+        })
         for img_bytes in page_images_png[:3]:
             parts.append({
                 "inlineData": {
-                    "mimeType": "image/png",
+                    "mimeType": _detect_image_mime(img_bytes),
                     "data": base64.b64encode(img_bytes).decode("ascii"),
                 }
             })
@@ -161,13 +177,23 @@ def extract_with_llm(
     headers = {"x-goog-api-key": GEMINI_API_KEY}
 
     last_err = None
-    for model in models:
+    attempts_summary: List[str] = []
+
+    for idx, model in enumerate(models):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             with httpx.Client(timeout=LLM_TIMEOUT_SECONDS) as client:
                 resp = client.post(url, headers=headers, json=payload)
+
+            # One quick retry on the primary model if it hits a brief 503/429 spike
+            if resp.status_code in (429, 503) and idx == 0:
+                time.sleep(0.8)
+                with httpx.Client(timeout=LLM_TIMEOUT_SECONDS) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+
             if resp.status_code != 200:
                 last_err = _sanitize_error(resp)
+                attempts_summary.append(f"{model}: HTTP {resp.status_code}")
                 log.warning("Gemini model=%s failed: %s", model, last_err)
                 # Auth errors won't be fixed by trying another model
                 if resp.status_code in (400, 401, 403):
@@ -175,7 +201,13 @@ def extract_with_llm(
                 continue
 
             body = resp.json()
-            text_out = body["candidates"][0]["content"]["parts"][0]["text"]
+            candidates = body.get("candidates") or []
+            if not candidates or not candidates[0].get("content", {}).get("parts"):
+                last_err = f"Gemini model={model} returned empty candidate content"
+                attempts_summary.append(f"{model}: empty response")
+                continue
+
+            text_out = candidates[0]["content"]["parts"][0].get("text", "")
             parsed = json.loads(text_out)
             if isinstance(parsed.get("evidence"), dict):
                 parsed["evidence"] = {k: v for k, v in parsed["evidence"].items() if v}
@@ -197,6 +229,10 @@ def extract_with_llm(
             return extracted, None
         except Exception as exc:
             last_err = f"{type(exc).__name__} on {model}"
+            attempts_summary.append(f"{model}: {type(exc).__name__}")
             log.warning("Gemini model=%s error: %s", model, last_err)
 
-    return None, last_err or "LLM extraction failed"
+    summary_err = last_err or "LLM extraction failed"
+    if len(attempts_summary) > 1:
+        summary_err = f"{summary_err} (tried: {', '.join(attempts_summary[:4])})"
+    return None, summary_err

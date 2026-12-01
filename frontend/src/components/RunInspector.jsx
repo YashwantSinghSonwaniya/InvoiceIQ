@@ -173,7 +173,12 @@ export function RunInspector({ run, steps = [], streaming, onReviewed, notify })
                   )}
                   {extractMethod && (
                     <span className="chip">
-                      Extractor: {extractMethod === "llm" ? "GEMINI AI" : "RULES"}
+                      Extractor:{" "}
+                      {extractMethod === "llm"
+                        ? "GEMINI AI"
+                        : extractMethod === "none"
+                        ? "NONE (FAILED)"
+                        : "RULES"}
                     </span>
                   )}
                 </div>
