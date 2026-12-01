@@ -94,14 +94,30 @@ def _serialize_invoice_brief(inv: Invoice) -> Dict[str, Any]:
     }
 
 
-def _serialize_run(run: ProcessingRun, db: Session, include_steps: bool = False) -> Dict[str, Any]:
+def _serialize_run(
+    run: ProcessingRun,
+    db: Session,
+    include_steps: bool = False,
+    invoice_status_map: Optional[Dict[int, str]] = None,
+) -> Dict[str, Any]:
+    inv_status: Optional[str] = None
+    inv: Optional[Invoice] = None
+    if run.invoice_id:
+        if invoice_status_map is not None:
+            inv_status = invoice_status_map.get(run.invoice_id)
+        else:
+            inv = db.query(Invoice).filter(Invoice.id == run.invoice_id).first()
+            inv_status = inv.status if inv else None
+
     out: Dict[str, Any] = {
         "id": run.id,
         "filename_original": run.filename_original,
         "source": run.source,
         "sample_id": run.sample_id,
         "status": run.status,
-        "decision": run.decision,
+        "decision": run.decision,  # original automated system decision (preserved)
+        "invoice_status": inv_status,
+        "final_status": inv_status or run.decision or run.status,
         "headline": run.headline,
         "explanation": run.explanation,
         "reasons": run.reasons or [],
@@ -121,7 +137,8 @@ def _serialize_run(run: ProcessingRun, db: Session, include_steps: bool = False)
         )
         out["steps"] = [_serialize_step(s) for s in steps]
 
-        inv = db.query(Invoice).filter(Invoice.id == run.invoice_id).first() if run.invoice_id else None
+        if inv is None and run.invoice_id:
+            inv = db.query(Invoice).filter(Invoice.id == run.invoice_id).first()
         out["invoice"] = _serialize_invoice_brief(inv) if inv else None
 
         events = (
@@ -207,7 +224,12 @@ def list_runs(
     if status:
         q = q.filter(ProcessingRun.status == status)
     runs = q.order_by(ProcessingRun.created_at.desc()).limit(limit).all()
-    return [_serialize_run(r, db, include_steps=False) for r in runs]
+    inv_ids = [r.invoice_id for r in runs if r.invoice_id is not None]
+    inv_status_map: Dict[int, str] = {}
+    if inv_ids:
+        for inv_id, inv_st in db.query(Invoice.id, Invoice.status).filter(Invoice.id.in_(inv_ids)).all():
+            inv_status_map[inv_id] = inv_st
+    return [_serialize_run(r, db, include_steps=False, invoice_status_map=inv_status_map) for r in runs]
 
 
 @router.get("/runs/{run_id}")

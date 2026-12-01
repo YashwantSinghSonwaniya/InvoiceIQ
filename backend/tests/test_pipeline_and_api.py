@@ -590,3 +590,67 @@ def test_scanned_pdf_vision_malformed_json_handled_cleanly():
         assert "dummy-test-key" not in err
 
 
+def test_human_rejection_reflected_in_runs_dashboard_and_audit():
+    """Rejecting a NEEDS_REVIEW invoice must update final_status on /api/runs while
+    preserving the original automated decision ('NEEDS_REVIEW') and leaving PO balance unchanged.
+    """
+    client = TestClient(app)
+    samples = client.get("/api/samples").json()
+
+    with patch("app.pipeline.stages.is_llm_configured", return_value=False), \
+         patch("app.extractors.llm.is_llm_configured", return_value=False):
+        run_ids = {}
+        for sid in ("split_po_a", "split_po_b"):
+            entry = next(s for s in samples if s["id"] == sid)
+            pdf = SAMPLES_DIR / entry["file"]
+            with SessionLocal() as db:
+                run = create_run(db, entry["file"], source="sample", sample_id=sid)
+            done = execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+            run_ids[sid] = done.id
+
+    queue = client.get("/api/invoices", params={"status": "needs_review"}).json()
+    assert len(queue) == 1
+    inv_b_id = queue[0]["id"]
+
+    resp = client.post(
+        f"/api/invoices/{inv_b_id}/review",
+        json={
+            "action": "reject",
+            "comment": "Exceeds remaining PO balance beyond 2% tolerance",
+            "reviewer": "AP Analyst",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "rejected"
+    assert resp.json()["decision"] == "NEEDS_REVIEW"
+
+    # /api/runs and /api/runs/{id} expose final_status='rejected' while preserving decision='NEEDS_REVIEW'
+    runs = client.get("/api/runs").json()
+    run_b = next(r for r in runs if r["id"] == run_ids["split_po_b"])
+    assert run_b["decision"] == "NEEDS_REVIEW"
+    assert run_b["invoice_status"] == "rejected"
+    assert run_b["final_status"] == "rejected"
+
+    run_b_detail = client.get(f"/api/runs/{run_ids['split_po_b']}").json()
+    assert run_b_detail["final_status"] == "rejected"
+    assert run_b_detail["decision"] == "NEEDS_REVIEW"
+
+    # Dashboard & Review Queue are 100% consistent
+    assert client.get("/api/invoices", params={"status": "needs_review"}).json() == []
+    stats = client.get("/api/analytics/summary").json()
+    assert stats["open_exceptions"] == 0
+    assert stats["rejected"] == 1
+
+    # PO-2026-010 balance unchanged (only split_po_a ₹60,003.00 consumed)
+    with SessionLocal() as db:
+        po10 = db.query(PurchaseOrder).filter_by(po_number="PO-2026-010").first()
+        invoiced, remaining = compute_po_balances(db, po10)
+        assert invoiced == Decimal("60003.00")
+        assert remaining == Decimal("39997.00")
+        events = db.query(AuditEvent).filter_by(invoice_id=inv_b_id).order_by(AuditEvent.id.asc()).all()
+        actions = [e.action for e in events]
+        assert "system_needs_review" in actions
+        assert "human_reject" in actions
+
+
+

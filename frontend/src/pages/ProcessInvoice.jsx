@@ -127,7 +127,9 @@ export function ProcessInvoice({ notify }) {
               >
                 <div className="sample-top">
                   <span className="sample-title">{s.title}</span>
-                  <StatusBadge value={s.expected_decision} />
+                  <span title="Expected automated system decision for this demo scenario">
+                    <StatusBadge value={s.expected_decision} />
+                  </span>
                 </div>
                 <p className="sample-desc">{s.scenario}</p>
                 <div className="sample-foot">

@@ -244,7 +244,13 @@ export function Dashboard({ notify }) {
                     {r.source === "sample" && <span className="chip-sm">sample</span>}
                   </td>
                   <td>
-                    <StatusBadge value={r.decision || r.status} />
+                    <StatusBadge value={r.final_status || r.decision || r.status} />
+                    {r.decision === "NEEDS_REVIEW" &&
+                      (r.invoice_status === "approved" || r.invoice_status === "rejected") && (
+                        <div className="muted-xs" style={{ marginTop: 2 }}>
+                          System: Needs Review
+                        </div>
+                      )}
                   </td>
                   <td className="truncate-cell">{r.headline || "—"}</td>
                   <td className="num">{formatDuration(r.duration_ms)}</td>
