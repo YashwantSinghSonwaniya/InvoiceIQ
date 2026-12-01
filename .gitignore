@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+backend/venv/
+.venv/
+.pytest_cache/
+
+# Runtime data (never commit invoices or databases)
+backend/*.db
+backend/*.db-*
+backend/data/
+backend/uploads/
+backend/legacy/
+
+# Secrets
+.env
+!.env.example
+
+# Node
+node_modules/
+frontend/dist/
+
+# OS / editor
+.DS_Store
