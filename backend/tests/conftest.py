@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 _TEST_DIR = Path(tempfile.mkdtemp(prefix="invoiceiq_pytest_"))
+os.environ["INVOICEIQ_TEST_MODE"] = "1"
 os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DIR / 'test.db'}"
 os.environ["DATA_DIR"] = str(_TEST_DIR)
 os.environ["DEMO_MODE"] = "true"

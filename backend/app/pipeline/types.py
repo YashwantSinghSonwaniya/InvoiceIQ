@@ -65,6 +65,7 @@ class NormalizedInvoice:
     currency: str = "INR"
     subtotal: Optional[Decimal] = None
     discount: Decimal = Decimal("0.00")
+    taxable_amount: Optional[Decimal] = None
     cgst: Optional[Decimal] = None
     sgst: Optional[Decimal] = None
     igst: Optional[Decimal] = None

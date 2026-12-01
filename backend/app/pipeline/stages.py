@@ -339,6 +339,9 @@ def stage_normalize(ctx: PipelineContext, _db) -> StageResult:
     norm.currency = (ext.currency or DEFAULT_CURRENCY).upper()
     norm.subtotal = to_money(ext.subtotal)
     norm.discount = to_money(ext.discount) or Decimal("0.00")
+    norm.taxable_amount = to_money(ext.taxable_amount)
+    if norm.taxable_amount is None and norm.subtotal is not None:
+        norm.taxable_amount = (norm.subtotal - norm.discount).quantize(CENT)
     norm.cgst = to_money(ext.cgst)
     norm.sgst = to_money(ext.sgst)
     norm.igst = to_money(ext.igst)
@@ -381,6 +384,7 @@ def stage_normalize(ctx: PipelineContext, _db) -> StageResult:
             "po_number": norm.po_number,
             "subtotal": str(norm.subtotal) if norm.subtotal is not None else None,
             "discount": str(norm.discount),
+            "taxable_amount": str(norm.taxable_amount) if norm.taxable_amount is not None else None,
             "tax_total": str(norm.tax_total),
             "tax_inclusive": norm.tax_inclusive,
             "total": str(norm.total) if norm.total is not None else None,
@@ -451,35 +455,92 @@ def stage_validate(ctx: PipelineContext, _db) -> StageResult:
         else:
             checks.append({"check": "Total arithmetic", "status": "pass", "detail": f"{money_str(expected)} ≈ {money_str(norm.total)}"})
 
-    # 3. Line-item sum check
-    if norm.line_items and norm.subtotal is not None:
+    # 3. Line-item sum check (compare against subtotal OR post-discount taxable_amount)
+    if norm.line_items and (norm.subtotal is not None or norm.taxable_amount is not None):
         line_amts = [to_money(li["amount"]) for li in norm.line_items if li.get("amount") is not None]
         if len(line_amts) == len(norm.line_items) and line_amts:
             line_sum = sum(line_amts, Decimal("0.00"))
-            if abs(line_sum - norm.subtotal) > ARITHMETIC_TOLERANCE:
+            matches_subtotal = norm.subtotal is not None and abs(line_sum - norm.subtotal) <= ARITHMETIC_TOLERANCE
+            matches_taxable = (
+                norm.taxable_amount is not None
+                and abs(line_sum - norm.taxable_amount) <= ARITHMETIC_TOLERANCE
+            )
+            if not (matches_subtotal or matches_taxable):
                 warns += 1
-                msg = f"Line items sum to {money_str(line_sum)} vs subtotal {money_str(norm.subtotal)}."
+                target_lbl = (
+                    f"subtotal {money_str(norm.subtotal)} / taxable {money_str(norm.taxable_amount)}"
+                    if norm.taxable_amount is not None and norm.taxable_amount != norm.subtotal
+                    else f"subtotal {money_str(norm.subtotal)}"
+                )
+                msg = f"Line items sum to {money_str(line_sum)} vs {target_lbl}."
                 ctx.add_finding("W03", "warning", "LINE_SUM_VARIANCE", msg)
                 checks.append({"check": "Line-item sum", "status": "warning", "detail": msg})
             else:
-                checks.append({"check": "Line-item sum", "status": "pass", "detail": f"{len(line_amts)} lines = {money_str(line_sum)}"})
+                matched_lbl = "taxable amount" if (matches_taxable and not matches_subtotal) else "subtotal"
+                checks.append({
+                    "check": "Line-item sum",
+                    "status": "pass",
+                    "detail": f"{len(line_amts)} lines = {money_str(line_sum)} (matches {matched_lbl})",
+                })
 
-    # 4. Date sanity
+    # 4. Date & payment-terms sanity (never mutates extracted dates)
+    stated_terms_days: Optional[int] = None
+    if ctx.raw_text:
+        m_terms = re.search(
+            r"(?:payment\s+(?:within|terms\s*[:\-]?)|net)\s*(\d{1,3})\s*days",
+            ctx.raw_text,
+            re.IGNORECASE,
+        )
+        if m_terms:
+            stated_terms_days = int(m_terms.group(1))
+
     if norm.invoice_date and norm.due_date:
-        if norm.due_date < norm.invoice_date:
+        delta_days = (norm.due_date - norm.invoice_date).days
+        if delta_days < 0:
+            hard_fails += 1
+            msg = f"Due date ({norm.due_date}) is earlier than invoice date ({norm.invoice_date}). Verify invoice dates."
+            ctx.add_finding("R09", "fail", "DATE_TERMS_CONFLICT", msg)
+            checks.append({"check": "Date & terms", "status": "fail", "detail": "Due date < invoice date"})
+        elif delta_days > 365:
+            hard_fails += 1
+            terms_note = (
+                f" — conflicts with stated payment terms ({stated_terms_days} days)"
+                if stated_terms_days is not None
+                else ""
+            )
+            msg = (
+                f"Unusual payment period: due date ({norm.due_date}) is {delta_days} days after "
+                f"invoice date ({norm.invoice_date}){terms_note}. Human review recommended."
+            )
+            ctx.add_finding("R09", "fail", "DATE_TERMS_CONFLICT", msg, {
+                "invoice_date": norm.invoice_date.isoformat(),
+                "due_date": norm.due_date.isoformat(),
+                "delta_days": delta_days,
+                "stated_terms_days": stated_terms_days,
+            })
+            checks.append({
+                "check": "Date & terms",
+                "status": "fail",
+                "detail": f"{delta_days} days (>365d){terms_note}",
+            })
+        elif stated_terms_days is not None and abs(delta_days - stated_terms_days) > 30:
             warns += 1
-            ctx.add_finding("W04", "warning", "DUE_BEFORE_INVOICE", "Due date is earlier than invoice date.")
-            checks.append({"check": "Date sanity", "status": "warning", "detail": "Due date < invoice date"})
-        elif (norm.due_date - norm.invoice_date).days > 365:
-            warns += 1
-            ctx.add_finding("W04", "warning", "UNUSUAL_PAYMENT_TERMS", f"Due date is {(norm.due_date - norm.invoice_date).days} days after invoice date.")
-            checks.append({"check": "Date sanity", "status": "warning", "detail": "Payment terms > 365 days"})
+            msg = (
+                f"Due date ({norm.due_date}, {delta_days} days) differs from stated payment terms "
+                f"({stated_terms_days} days)."
+            )
+            ctx.add_finding("W04", "warning", "PAYMENT_TERMS_CONFLICT", msg)
+            checks.append({"check": "Date & terms", "status": "warning", "detail": msg})
         else:
-            checks.append({"check": "Date sanity", "status": "pass", "detail": f"{norm.invoice_date} → {norm.due_date}"})
+            checks.append({
+                "check": "Date & terms",
+                "status": "pass",
+                "detail": f"{norm.invoice_date} → {norm.due_date} ({delta_days} days)",
+            })
     elif not norm.invoice_date:
         warns += 1
         ctx.add_finding("W04", "warning", "MISSING_INVOICE_DATE", "Invoice date not found.")
-        checks.append({"check": "Date sanity", "status": "warning", "detail": "Invoice date missing"})
+        checks.append({"check": "Date & terms", "status": "warning", "detail": "Invoice date missing"})
 
     # 5. GSTIN format
     if norm.vendor_gstin:

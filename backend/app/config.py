@@ -7,7 +7,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BACKEND_DIR / ".env")
+# In normal local/dev runs, prefer backend/.env over stale shell environment variables
+# (e.g. an old exported GEMINI_API_KEY). In automated tests or container deployments
+# without a .env file, process environment variables remain authoritative.
+_ENV_FILE = BACKEND_DIR / ".env"
+if _ENV_FILE.exists() and os.getenv("INVOICEIQ_TEST_MODE") != "1":
+    load_dotenv(_ENV_FILE, override=True)
+else:
+    load_dotenv(_ENV_FILE, override=False)
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -56,8 +63,16 @@ OCR_MIN_CONFIDENCE = float(os.getenv("OCR_MIN_CONFIDENCE", "70"))
 # LLM extraction (optional: the pipeline falls back to the rule-based parser)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").lower()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
-LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "45"))
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
+LLM_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "LLM_FALLBACK_MODELS",
+        "gemini-3.8-flash,gemini-3.1-flash-lite,gemini-flash-latest",
+    ).split(",")
+    if m.strip()
+]
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "25"))
 LLM_ENABLED = _bool("LLM_ENABLED", True) and bool(GEMINI_API_KEY)
 
 # Startup & demo behaviour

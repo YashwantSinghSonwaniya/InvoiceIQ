@@ -69,55 +69,89 @@ def _extract_vendor_gstin(text: str) -> Tuple[Optional[str], Optional[str]]:
 
 def _extract_lines(lines: List[str]) -> List[ExtractedLine]:
     """Parse common tabular line-item blocks:
-    - Multi-line cells (PyMuPDF HTML tables emit one line per cell: #, desc, qty, rate, amount)
+    - Multi-line cells emitted by PyMuPDF HTML/Invoiceo tables (both 5-column
+      '#, Description, Qty, Rate, Amount' and 8-column Invoiceo
+      '#, ITEM, HSN/SAC, QTY, RATE, DISC., TAXABLE, AMOUNT' layouts)
     - Single-line rows ('1  Item desc  10  8,500.00  85,000.00')
     """
     items: List[ExtractedLine] = []
-    # Find table header
     start_idx = None
+    header_tokens: List[str] = []
+
     for i, ln in enumerate(lines):
         if ln.strip().lower() in {"#", "sl", "no", "s.no", "sr", "sr."}:
-            window = " ".join(lines[i : i + 6]).lower()
+            window = " ".join(lines[i : i + 9]).lower()
             if any(k in window for k in ("description", "item", "service")) and any(
                 k in window for k in ("amount", "total")
             ):
-                # Advance past header tokens (usually 5 tokens: #, desc, qty, rate, amount)
                 j = i + 1
-                while j < min(i + 8, len(lines)) and not re.fullmatch(r"\d+", lines[j].strip()):
+                while j < min(i + 10, len(lines)) and not re.fullmatch(r"1", lines[j].strip()):
+                    header_tokens.append(lines[j].strip().lower())
                     j += 1
-                start_idx = j
+                if j < len(lines) and lines[j].strip() == "1":
+                    start_idx = j
                 break
+
+    _STOP_RE = re.compile(
+        r"^(?:amount\s+in\s+words|sub[\s\-]*total|taxable|discount|cgst|sgst|igst|grand\s+total|total|payment\s+terms|notes)\b",
+        re.IGNORECASE,
+    )
 
     if start_idx is not None:
+        # Collect rows by detecting sequential line numbers (1, 2, 3...)
         i = start_idx
-        while i + 4 < len(lines):
-            if not re.fullmatch(r"\d{1,2}", lines[i].strip()):
+        expected_no = 1
+        while i < len(lines):
+            if _STOP_RE.match(lines[i].strip()):
                 break
-            line_no = int(lines[i].strip())
-            desc = lines[i + 1].strip()
-            qty_raw = re.sub(r"[^0-9.]", "", lines[i + 2].strip().split()[0]) if lines[i + 2].strip() else ""
-            rate_dec = to_money(lines[i + 3])
-            amt_dec = to_money(lines[i + 4])
-            if desc and amt_dec is not None and qty_raw:
-                try:
-                    qty = float(qty_raw)
-                except ValueError:
-                    qty = None
-                items.append(
-                    ExtractedLine(
-                        line_no=line_no,
-                        description=desc[:200],
-                        quantity=qty,
-                        unit_price=float(rate_dec) if rate_dec is not None else None,
-                        amount=float(amt_dec),
+            if lines[i].strip() != str(expected_no):
+                break
+            # Find where next row or table footer starts
+            j = i + 1
+            while j < len(lines) and j < i + 12:
+                tok = lines[j].strip()
+                if _STOP_RE.match(tok) or tok == str(expected_no + 1):
+                    break
+                j += 1
+            row_cells = [lines[k].strip() for k in range(i + 1, j)]
+            if len(row_cells) >= 4:
+                desc = row_cells[0]
+                # Remove trailing standalone '-' merged from HSN/SAC column (e.g. "oil, 15 L tin -")
+                desc = re.sub(r"\s+-\s*$", "", desc).strip()
+                # Find quantity cell (number optionally followed by unit like '10 PAC', '40 BAG', '20')
+                qty = None
+                qty_idx = None
+                for idx, cell in enumerate(row_cells[1:], start=1):
+                    m_qty = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:[A-Za-z]{1,6})?", cell)
+                    if m_qty:
+                        qty = float(m_qty.group(1))
+                        qty_idx = idx
+                        break
+                # Collect money cells after qty (skipping percentage cells like '2%')
+                money_vals = []
+                search_from = (qty_idx + 1) if qty_idx is not None else 1
+                for cell in row_cells[search_from:]:
+                    if "%" in cell or cell == "-":
+                        continue
+                    d = to_money(cell)
+                    if d is not None:
+                        money_vals.append(float(d))
+                if desc and money_vals:
+                    unit_price = money_vals[0] if len(money_vals) >= 2 else None
+                    amount = money_vals[-1]
+                    items.append(
+                        ExtractedLine(
+                            line_no=expected_no,
+                            description=desc[:200],
+                            quantity=qty,
+                            unit_price=unit_price,
+                            amount=amount,
+                        )
                     )
-                )
-                i += 5
-            else:
-                break
+            expected_no += 1
+            i = j
 
     if not items:
-        # Fallback: single-line OCR / plain-text rows like "1 Freight Delhi 1 48,000.00 48,000.00"
         row_re = re.compile(
             r"^\s*(\d{1,2})\s+(.+?)\s+(\d+(?:\.\d+)?)\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*$"
         )
@@ -211,12 +245,22 @@ def extract_with_rules(raw_text: str) -> ExtractedInvoice:
         text,
         [
             rf"Sub[\s\-]*Total\s*[:\-]?\s*\n?\s*{_AMT_PAT}",
-            rf"Taxable\s*(?:Value|Amount)\s*[:\-]?\s*\n?\s*{_AMT_PAT}",
         ],
     )
+    taxable_amount, ev_taxable = _match_amount(
+        text,
+        [
+            rf"Taxable[ \t]+(?:Value|Amount)\s*[:\-]?\s*\n?\s*{_AMT_PAT}",
+        ],
+    )
+    if subtotal is None and taxable_amount is not None:
+        subtotal, ev = taxable_amount, ev_taxable
     if subtotal is not None:
         evidence["subtotal"] = ev
         confidence["subtotal"] = 0.94
+    if taxable_amount is not None:
+        evidence["taxable_amount"] = ev_taxable
+        confidence["taxable_amount"] = 0.94
 
     discount, ev = _match_amount(
         text,
@@ -308,6 +352,7 @@ def extract_with_rules(raw_text: str) -> ExtractedInvoice:
         currency="INR",
         subtotal=subtotal,
         discount=discount,
+        taxable_amount=taxable_amount,
         cgst=cgst,
         sgst=sgst,
         igst=igst,

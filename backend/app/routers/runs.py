@@ -55,6 +55,11 @@ def _serialize_invoice_brief(inv: Invoice) -> Dict[str, Any]:
         "currency": inv.currency,
         "subtotal": float(inv.subtotal) if inv.subtotal is not None else None,
         "discount": float(inv.discount) if inv.discount is not None else None,
+        "taxable_amount": (
+            round(float(inv.subtotal) - float(inv.discount or 0), 2)
+            if inv.subtotal is not None
+            else None
+        ),
         "tax_total": float(inv.tax_total) if inv.tax_total is not None else None,
         "cgst": float(inv.cgst) if inv.cgst is not None else None,
         "sgst": float(inv.sgst) if inv.sgst is not None else None,

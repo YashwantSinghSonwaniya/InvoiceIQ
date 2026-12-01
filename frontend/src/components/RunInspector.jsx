@@ -172,7 +172,9 @@ export function RunInspector({ run, steps = [], streaming, onReviewed, notify })
                     <span className="chip">Source: {sourceType.toUpperCase()}</span>
                   )}
                   {extractMethod && (
-                    <span className="chip">Extractor: {extractMethod.toUpperCase()}</span>
+                    <span className="chip">
+                      Extractor: {extractMethod === "llm" ? "GEMINI AI" : "RULES"}
+                    </span>
                   )}
                 </div>
               </div>
@@ -208,6 +210,22 @@ export function RunInspector({ run, steps = [], streaming, onReviewed, notify })
                   <span>Subtotal</span>
                   <strong className="num">{formatMoney(invoice?.subtotal ?? normDetails.subtotal)}</strong>
                 </div>
+                {Number(invoice?.discount ?? normDetails.discount ?? 0) > 0 && (
+                  <div className="field">
+                    <span>Discount</span>
+                    <strong className="num">
+                      −{formatMoney(invoice?.discount ?? normDetails.discount)}
+                    </strong>
+                  </div>
+                )}
+                {Number(invoice?.discount ?? normDetails.discount ?? 0) > 0 && (
+                  <div className="field">
+                    <span>Taxable Amount</span>
+                    <strong className="num">
+                      {formatMoney(invoice?.taxable_amount ?? normDetails.taxable_amount)}
+                    </strong>
+                  </div>
+                )}
                 <div className="field">
                   <span>Tax {invoice?.tax_inclusive ? "(incl.)" : ""}</span>
                   <strong className="num">{formatMoney(invoice?.tax_total ?? normDetails.tax_total)}</strong>

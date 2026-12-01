@@ -416,3 +416,85 @@ def test_alembic_fresh_migration(tmp_path):
     )
     assert res.returncode == 0, res.stderr
     assert db_file.exists()
+
+
+def test_discount_taxable_8col_lines_and_date_terms_conflict():
+    """Verify 8-column Invoiceo-style tables extract discount, taxable_amount, and all lines,
+    and that a >365-day due date conflicting with stated payment terms triggers human review
+    without mutating the invoice dates.
+    """
+    from app.extractors.regex import extract_with_rules
+
+    invoiceo_text = """
+Northwind Traders Pvt Ltd
+GSTIN: 07AABCN1234F1Z5
+INVOICE
+Invoice no. NW-DISC-001
+Date 30 Nov 2026
+Due date 19 Jan 2029
+PO Number PO-2026-002
+#
+ITEM
+HSN/SAC
+QTY
+RATE
+DISC.
+TAXABLE
+AMOUNT
+1
+Sev, 205 kg pac
+-
+10 PAC
+1,450.00
+2%
+14,210.00
+14,210.00
+2
+Potato, 15 kg kgs
+-
+20 KGS
+2,100.00
+2%
+41,160.00
+41,160.00
+Subtotal
+56,500.00
+Discount
+- 1,130.00
+Taxable amount
+55,370.00
+Grand total
+₹55,370.00
+NOTES
+Payment within 21 days of the invoice date.
+"""
+    ext = extract_with_rules(invoiceo_text)
+    assert ext.subtotal == 56500.0
+    assert ext.discount == 1130.0
+    assert ext.taxable_amount == 55370.0
+    assert ext.total == 55370.0
+    assert len(ext.line_items) == 2
+    assert ext.line_items[0].description == "Sev, 205 kg pac"
+    assert ext.line_items[0].quantity == 10.0
+    assert ext.line_items[0].amount == 14210.0
+    assert ext.line_items[1].description == "Potato, 15 kg kgs"
+    assert ext.line_items[1].amount == 41160.0
+
+    # End-to-end run: approved vendor + >365d due date conflicting with 21-day terms -> NEEDS_REVIEW (R09)
+    pdf = _make_simple_pdf(invoiceo_text)
+    try:
+        with SessionLocal() as db:
+            run = create_run(db, "nw_disc.pdf")
+        done = execute_run_sync(run.id, pdf, "nw_disc.pdf", pace_ms=0)
+        assert done.decision == "NEEDS_REVIEW"
+        assert any(r["code"] == "DATE_TERMS_CONFLICT" for r in done.reasons)
+        # Verify dates were NOT silently altered
+        with SessionLocal() as db:
+            inv = db.query(Invoice).filter_by(id=done.invoice_id).first()
+            assert str(inv.invoice_date) == "2026-11-30"
+            assert str(inv.due_date) == "2029-01-19"
+            assert inv.discount == Decimal("1130.00")
+            assert len(inv.lines) == 2
+    finally:
+        pdf.unlink(missing_ok=True)
+

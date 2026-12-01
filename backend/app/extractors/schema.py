@@ -23,6 +23,7 @@ class ExtractedInvoice(BaseModel):
     currency: str = "INR"
     subtotal: Optional[float] = None
     discount: Optional[float] = None
+    taxable_amount: Optional[float] = None
     cgst: Optional[float] = None
     sgst: Optional[float] = None
     igst: Optional[float] = None
