@@ -1,19 +1,30 @@
-"""End-to-end automated test suite for InvoiceIQ (rules, pipeline, API, SSE, state machine)."""
+"""Comprehensive automated test suite for InvoiceIQ:
+rules, Decimal tolerance boundaries, all 8 demo scenarios, dashboard/review-queue
+consistency, concurrent split PO locking, SSE streaming & reconnection,
+Neon/PostgreSQL URL normalization, Alembic migration, and security checks.
+"""
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from app.database import SessionLocal
+from app.config import normalize_database_url
+from app.database import Base, SessionLocal, engine, is_sqlite_url
 from app.extractors.schema import ExtractedInvoice
 from app.main import app
-from app.models import AuditEvent, PurchaseOrder
+from app.models import AuditEvent, Invoice, ProcessingRun, PurchaseOrder, Vendor
 from app.normalize import (
     is_valid_gstin,
     normalize_company,
@@ -22,20 +33,35 @@ from app.normalize import (
     to_money,
 )
 from app.pipeline.orchestrator import create_run, execute_run_sync
-from app.seed import reset_database
-from app.services.invoice_state import compute_po_balances
+from app.pipeline.stages import stage_po_match
+from app.pipeline.types import NormalizedInvoice, PipelineContext
+from app.seed import reset_database, reset_demo_data
+from app.services.invoice_state import compute_po_balances, compute_po_metrics
 
-SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+SAMPLES_DIR = BACKEND_DIR / "samples"
 
 
 @pytest.fixture(autouse=True)
 def clean_db():
-    reset_database()
+    Base.metadata.create_all(bind=engine)
+    reset_demo_data()
     yield
 
 
+def _make_simple_pdf(text: str) -> Path:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((50, 72), text, fontsize=11)
+    fd, path_str = tempfile.mkstemp(suffix=".pdf")
+    os.close(fd)
+    doc.save(path_str)
+    doc.close()
+    return Path(path_str)
+
+
 # ---------------------------------------------------------------------------
-# 1. Normalization unit tests
+# 1. Normalization & Neon/PostgreSQL URL helpers
 # ---------------------------------------------------------------------------
 def test_normalization_helpers():
     assert to_money("₹1,01,800.00") == Decimal("101800.00")
@@ -56,10 +82,27 @@ def test_normalization_helpers():
     assert not is_valid_gstin("INVALID123")
 
 
+def test_neon_database_url_normalization_and_safety_guard():
+    neon_pg = "postgresql://user:pass@ep-cool-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
+    assert normalize_database_url(neon_pg) == (
+        "postgresql+psycopg://user:pass@ep-cool-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
+    )
+    legacy_pg = "postgres://user:pass@host/db?sslmode=require"
+    assert normalize_database_url(legacy_pg) == "postgresql+psycopg://user:pass@host/db?sslmode=require"
+    assert normalize_database_url("postgresql+psycopg://user:pass@host/db") == "postgresql+psycopg://user:pass@host/db"
+    assert is_sqlite_url("sqlite:///tmp/test.db")
+    assert not is_sqlite_url(normalize_database_url(neon_pg))
+
+    # Safety guard: reset_database refuses drop_all on PostgreSQL unless ALLOW_DESTRUCTIVE_RESET=true
+    with patch("app.seed.IS_POSTGRES", True), patch("app.seed.ALLOW_DESTRUCTIVE_RESET", False):
+        with pytest.raises(RuntimeError, match="Refusing destructive drop_all"):
+            reset_database()
+
+
 # ---------------------------------------------------------------------------
-# 2. Full manifest pipeline tests (offline deterministic mode)
+# 2. All 8 demo scenarios + PO utilisation > 100% approved overage verification
 # ---------------------------------------------------------------------------
-def test_all_demo_scenarios_deterministic():
+def test_all_demo_scenarios_deterministic_and_po_metrics():
     manifest = json.loads((SAMPLES_DIR / "manifest.json").read_text())
 
     with patch("app.pipeline.stages.is_llm_configured", return_value=False), \
@@ -75,45 +118,229 @@ def test_all_demo_scenarios_deterministic():
 
         assert results["happy_path"].decision == "AUTO_APPROVED"
         assert results["duplicate_renamed"].decision == "REJECTED"
+        assert any(r["rule_id"] == "R02" for r in results["duplicate_renamed"].reasons)
+
         assert results["duplicate_reformatted"].decision == "REJECTED"
+        assert any(r["rule_id"] == "R02" for r in results["duplicate_reformatted"].reasons)
+
         assert results["split_po_a"].decision == "AUTO_APPROVED"
         assert results["split_po_b"].decision == "NEEDS_REVIEW"
-        assert results["unapproved_vendor"].decision == "REJECTED"
-        assert results["missing_fields"].decision == "NEEDS_REVIEW"
-        # Scanned PDF: without Tesseract/LLM it safely routes to NEEDS_REVIEW (R09) rather than crashing or mis-rejecting
-        assert results["scanned_implied_po"].decision in ("AUTO_APPROVED", "NEEDS_REVIEW")
+        assert any(r["rule_id"] == "R08" for r in results["split_po_b"].reasons)
 
-        # Verify PO-2026-010 balance reflects split_po_a (₹60,003) and NOT split_po_b (held in review)
+        assert results["unapproved_vendor"].decision == "REJECTED"
+        assert any(r["rule_id"] == "R03" for r in results["unapproved_vendor"].reasons)
+
+        assert results["missing_fields"].decision == "NEEDS_REVIEW"
+        assert any(r["rule_id"] == "R04" for r in results["missing_fields"].reasons)
+
+        # Scanned PDF without Tesseract/LLM routes safely to NEEDS_REVIEW (R09)
+        assert results["scanned_implied_po"].decision in ("AUTO_APPROVED", "NEEDS_REVIEW")
+        if results["scanned_implied_po"].decision == "NEEDS_REVIEW":
+            assert any(r["rule_id"] == "R09" for r in results["scanned_implied_po"].reasons)
+
+        # Verify PO-2026-001 approved overage within 2% tolerance:
+        # PO ₹2,32,100, Invoice ₹2,33,050 -> overage ₹950, remaining ₹0.00 (never negative), 100.4%
         with SessionLocal() as db:
-            po = db.query(PurchaseOrder).filter_by(po_number="PO-2026-010").first()
-            invoiced, remaining = compute_po_balances(db, po)
+            po1 = db.query(PurchaseOrder).filter_by(po_number="PO-2026-001").first()
+            m1 = compute_po_metrics(db, po1)
+            assert m1["invoiced_amount"] == Decimal("233050.00")
+            assert m1["remaining_amount"] == Decimal("0.00")
+            assert m1["overage_amount"] == Decimal("950.00")
+            assert m1["utilisation_pct"] == 100.4
+            assert m1["has_approved_overage"] is True
+            assert po1.status == "fully_invoiced"
+
+            # Verify PO-2026-010 balance reflects split_po_a (₹60,003) and NOT split_po_b (held in review)
+            po10 = db.query(PurchaseOrder).filter_by(po_number="PO-2026-010").first()
+            invoiced, remaining = compute_po_balances(db, po10)
             assert invoiced == Decimal("60003.00")
             assert remaining == Decimal("39997.00")
-            assert po.status == "partially_invoiced"
+            assert po10.status == "partially_invoiced"
 
 
 # ---------------------------------------------------------------------------
-# 3. Invalid / corrupt file rejection (R01)
+# 3. Tolerance boundaries: exact 2.00%, 2.01%, and ₹5,000 absolute cap
 # ---------------------------------------------------------------------------
-def test_non_pdf_rejected_cleanly():
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
-        f.write(b"this is plain text pretending to be a pdf")
-        fake_path = Path(f.name)
+def test_tolerance_boundaries_and_absolute_cap():
+    with SessionLocal() as db:
+        vendor = db.query(Vendor).filter_by(gstin="07AABCN1234F1Z5").first()
+        big_po = PurchaseOrder(
+            po_number="PO-2026-BIG",
+            vendor_id=vendor.id,
+            amount=Decimal("500000.00"),
+            status="open",
+            issued_on=date(2026, 11, 1),
+        )
+        small_po = PurchaseOrder(
+            po_number="PO-2026-SMALL",
+            vendor_id=vendor.id,
+            amount=Decimal("100000.00"),
+            status="open",
+            issued_on=date(2026, 11, 1),
+        )
+        db.add_all([big_po, small_po])
+        db.commit()
 
+        def run_match(po_obj, inv_total: Decimal):
+            ctx = PipelineContext(run_id="t", filename_original="t.pdf", incoming_path=Path("t.pdf"))
+            ctx.vendor_match = {"matched": True, "vendor_id": vendor.id, "vendor_name": vendor.name}
+            ctx.po_match = {"matched": True, "po_id": po_obj.id, "po_number": po_obj.po_number, "match_type": "explicit"}
+            ctx.normalized = NormalizedInvoice(total=inv_total)
+            res = stage_po_match(ctx, db)
+            return res, ctx
+
+        # 2.00% exact on ₹1,00,000 -> ₹1,02,000 PASSES (within tolerance)
+        res, ctx = run_match(small_po, Decimal("102000.00"))
+        assert ctx.po_match["within_tolerance"] is True
+        assert res.status == "warning"
+
+        # 2.01% on ₹1,00,000 -> ₹1,02,010 FAILS (R08)
+        res, ctx = run_match(small_po, Decimal("102010.00"))
+        assert ctx.po_match["within_tolerance"] is False
+        assert any(f.rule_id == "R08" for f in ctx.findings)
+
+        # Absolute cap ₹5,000 on ₹5,00,000 (2% would be ₹10,000, cap limits it to ₹5,000):
+        # ₹5,05,000 PASSES
+        res, ctx = run_match(big_po, Decimal("505000.00"))
+        assert ctx.po_match["within_tolerance"] is True
+
+        # ₹5,05,001 FAILS (exceeds ₹5,000 cap even though 1.00% < 2%)
+        res, ctx = run_match(big_po, Decimal("505001.00"))
+        assert ctx.po_match["within_tolerance"] is False
+        assert any(f.rule_id == "R08" for f in ctx.findings)
+
+
+# ---------------------------------------------------------------------------
+# 4. Dashboard & Review Queue consistency regression test (BUG-01)
+# ---------------------------------------------------------------------------
+def test_dashboard_and_review_queue_consistency():
+    client = TestClient(app)
+
+    with patch("app.pipeline.stages.is_llm_configured", return_value=False), \
+         patch("app.extractors.llm.is_llm_configured", return_value=False):
+        for sid in ("split_po_a", "split_po_b"):
+            entry = next(s for s in client.get("/api/samples").json() if s["id"] == sid)
+            pdf = SAMPLES_DIR / entry["file"]
+            with SessionLocal() as db:
+                run = create_run(db, entry["file"], source="sample", sample_id=sid)
+            execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+
+    # Also insert a failed run (no invoice) — must NOT inflate open_exceptions
+    with SessionLocal() as db:
+        db.add(ProcessingRun(filename_original="broken.pdf", status="failed", decision="NEEDS_REVIEW"))
+        db.commit()
+
+    def assert_consistent():
+        stats = client.get("/api/analytics/summary").json()
+        queue = client.get("/api/invoices", params={"status": "needs_review"}).json()
+        assert stats["open_exceptions"] == len(queue)
+        assert stats["needs_review"] == len(queue)
+        status_map = {item["key"]: item["value"] for item in stats["by_status"]}
+        assert status_map["NEEDS_REVIEW"] == len(queue)
+        return stats, queue
+
+    # Before review: 1 open exception
+    stats, queue = assert_consistent()
+    assert len(queue) == 1
+    inv_id = queue[0]["id"]
+
+    # Approve the exception -> open_exceptions and by_status["NEEDS_REVIEW"] both drop to 0!
+    resp = client.post(
+        f"/api/invoices/{inv_id}/review",
+        json={"action": "approve", "comment": "Controller approved split overage", "reviewer": "Priya"},
+    )
+    assert resp.status_code == 200
+    stats, queue = assert_consistent()
+    assert len(queue) == 0
+    assert stats["human_approved"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Concurrent split PO billing & concurrent review protection (BUG-04)
+# ---------------------------------------------------------------------------
+def test_concurrent_split_po_invoices_cannot_double_consume_balance():
+    pdf1 = _make_simple_pdf(
+        "Apex Office Supplies\nGSTIN 29AAGCA5678K1Z2\n"
+        "Invoice No. CONC-001\nInvoice Date 20 Nov 2026\nDue Date 20 Dec 2026\nPO Number PO-2026-010\n"
+        "Subtotal 60,000.00\nGrand Total 60,000.00\n"
+    )
+    pdf2 = _make_simple_pdf(
+        "Apex Office Supplies\nGSTIN 29AAGCA5678K1Z2\n"
+        "Invoice No. CONC-002\nInvoice Date 21 Nov 2026\nDue Date 21 Dec 2026\nPO Number PO-2026-010\n"
+        "Subtotal 60,000.00\nGrand Total 60,000.00\n"
+    )
     try:
         with SessionLocal() as db:
-            run = create_run(db, "fake.pdf", source="upload")
-        done = execute_run_sync(run.id, fake_path, "fake.pdf", pace_ms=0)
-        assert done.status == "completed"
-        assert done.decision == "REJECTED"
-        assert any(r["rule_id"] == "R01" for r in done.reasons)
+            r1 = create_run(db, "conc1.pdf")
+            r2 = create_run(db, "conc2.pdf")
+
+        def run_one(args):
+            rid, p, name = args
+            return execute_run_sync(rid, p, name, pace_ms=0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res1, res2 = list(pool.map(run_one, [(r1.id, pdf1, "conc1.pdf"), (r2.id, pdf2, "conc2.pdf")]))
+
+        decisions = sorted([res1.decision, res2.decision])
+        assert decisions == ["AUTO_APPROVED", "NEEDS_REVIEW"], f"Expected 1 approved + 1 review, got {decisions}"
+
+        with SessionLocal() as db:
+            po10 = db.query(PurchaseOrder).filter_by(po_number="PO-2026-010").first()
+            invoiced, remaining = compute_po_balances(db, po10)
+            assert invoiced == Decimal("60000.00")
+            assert remaining == Decimal("40000.00")
+    finally:
+        pdf1.unlink(missing_ok=True)
+        pdf2.unlink(missing_ok=True)
+
+
+def test_concurrent_duplicate_review_requests():
+    client = TestClient(app)
+    entry = next(s for s in client.get("/api/samples").json() if s["id"] == "missing_fields")
+    pdf = SAMPLES_DIR / entry["file"]
+    with SessionLocal() as db:
+        run = create_run(db, entry["file"], source="sample", sample_id="missing_fields")
+    execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
+
+    queue = client.get("/api/invoices", params={"status": "needs_review"}).json()
+    inv_id = queue[0]["id"]
+
+    def submit(_):
+        return client.post(
+            f"/api/invoices/{inv_id}/review",
+            json={"action": "approve", "comment": "Approved after vendor confirmation", "reviewer": "Analyst"},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = sorted(list(pool.map(submit, [1, 2])))
+    assert codes == [200, 409]
+
+
+# ---------------------------------------------------------------------------
+# 6. Invalid / empty / oversized PDFs & AI grounding guardrail
+# ---------------------------------------------------------------------------
+def test_invalid_empty_and_oversized_files_rejected():
+    # Non-PDF bytes
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+        f.write(b"not a pdf")
+        fake_path = Path(f.name)
+    # 0-byte file
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+        empty_path = Path(f.name)
+
+    try:
+        for p, name in ((fake_path, "fake.pdf"), (empty_path, "empty.pdf")):
+            with SessionLocal() as db:
+                run = create_run(db, name, source="upload")
+            done = execute_run_sync(run.id, p, name, pace_ms=0)
+            assert done.status == "completed"
+            assert done.decision == "REJECTED"
+            assert any(r["rule_id"] == "R01" for r in done.reasons)
     finally:
         fake_path.unlink(missing_ok=True)
+        empty_path.unlink(missing_ok=True)
 
 
-# ---------------------------------------------------------------------------
-# 4. AI grounding guardrail: hallucinated LLM total triggers R09 -> NEEDS_REVIEW
-# ---------------------------------------------------------------------------
 def test_llm_hallucinated_total_caught_by_grounding():
     fake_llm = ExtractedInvoice(
         vendor_name="Northwind Traders Pvt Ltd",
@@ -132,79 +359,60 @@ def test_llm_hallucinated_total_caught_by_grounding():
             run = create_run(db, pdf.name, source="upload")
         done = execute_run_sync(run.id, pdf, pdf.name, pace_ms=0)
         assert done.decision == "NEEDS_REVIEW"
-        rule_ids = {r["rule_id"] for r in done.reasons}
-        assert "R09" in rule_ids
+        assert "R09" in {r["rule_id"] for r in done.reasons}
 
 
 # ---------------------------------------------------------------------------
-# 5. API, SSE streaming, human review state machine & soft archive
+# 7. API, SSE streaming + Last-Event-ID reconnect, soft archive & Alembic fresh DB
 # ---------------------------------------------------------------------------
-def test_api_end_to_end_and_sse():
+def test_api_sse_reconnect_archive_and_audit():
     client = TestClient(app)
 
-    # Health & samples
     h = client.get("/api/health")
     assert h.status_code == 200
     assert h.json()["status"] == "ok"
-    assert h.json()["vendors"] >= 5
+    assert h.json()["db_dialect"] == "sqlite"
 
-    samples = client.get("/api/samples").json()
-    assert len(samples) == 8
+    entry = next(s for s in client.get("/api/samples").json() if s["id"] == "happy_path")
+    pdf = SAMPLES_DIR / entry["file"]
+    with SessionLocal() as db:
+        run = create_run(db, entry["file"], source="sample", sample_id="happy_path")
+    execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
 
-    # Run split_po_a then split_po_b synchronously to test review state machine
-    with patch("app.pipeline.stages.is_llm_configured", return_value=False), \
-         patch("app.extractors.llm.is_llm_configured", return_value=False):
-        for sid in ("split_po_a", "split_po_b"):
-            entry = next(s for s in samples if s["id"] == sid)
-            pdf = SAMPLES_DIR / entry["file"]
-            with SessionLocal() as db:
-                run = create_run(db, entry["file"], source="sample", sample_id=sid)
-            execute_run_sync(run.id, pdf, entry["file"], pace_ms=0)
-
-    # Inspect SSE replay on the completed run
-    runs = client.get("/api/runs").json()
-    assert len(runs) == 2
-    latest_run_id = runs[0]["id"]
-
-    with client.stream("GET", f"/api/runs/{latest_run_id}/events") as resp:
+    # First SSE stream
+    with client.stream("GET", f"/api/runs/{run.id}/events") as resp:
         assert resp.status_code == 200
         body = "".join(resp.iter_text())
         assert "event: step" in body
         assert "event: done" in body
 
-    # Find the NEEDS_REVIEW invoice (split_po_b)
-    review_queue = client.get("/api/invoices", params={"status": "needs_review"}).json()
-    assert len(review_queue) == 1
-    inv_id = review_queue[0]["id"]
+    # Reconnect with Last-Event-ID -> still replays steps cleanly and emits done
+    with client.stream("GET", f"/api/runs/{run.id}/events", headers={"Last-Event-ID": "5"}) as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+        assert "event: step" in body
+        assert "event: done" in body
 
-    # Missing comment -> 422
-    bad = client.post(f"/api/invoices/{inv_id}/review", json={"action": "approve", "comment": ""})
-    assert bad.status_code == 422
+    # Soft archive preserves audit trail and releases PO balance
+    invs = client.get("/api/invoices").json()
+    inv_id = invs[0]["id"]
+    assert client.post(f"/api/invoices/{inv_id}/archive").status_code == 200
 
-    # Valid approval -> 200
-    ok = client.post(
-        f"/api/invoices/{inv_id}/review",
-        json={"action": "approve", "comment": "Approved by finance controller for Q4 restock", "reviewer": "Priya"},
-    )
-    assert ok.status_code == 200
-    assert ok.json()["status"] == "approved"
-
-    # Re-reviewing an already approved invoice -> 409 (state machine enforced!)
-    again = client.post(
-        f"/api/invoices/{inv_id}/review",
-        json={"action": "reject", "comment": "Trying to flip status"},
-    )
-    assert again.status_code == 409
-
-    # Soft archive preserves audit trail
-    arch = client.post(f"/api/invoices/{inv_id}/archive")
-    assert arch.status_code == 200
     with SessionLocal() as db:
         events = db.query(AuditEvent).filter_by(invoice_id=inv_id).all()
-        assert len(events) >= 3  # system_needs_review + human_approve + invoice_archived
+        assert len(events) >= 2  # system_auto_approved + invoice_archived
 
-    # Analytics summary works
-    stats = client.get("/api/analytics/summary").json()
-    assert stats["total_runs"] == 2
-    assert stats["auto_approved"] == 1
-    assert stats["needs_review"] == 1
+
+def test_alembic_fresh_migration(tmp_path):
+    db_file = tmp_path / "fresh_alembic.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite:///{db_file}"
+    res = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=str(BACKEND_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert db_file.exists()

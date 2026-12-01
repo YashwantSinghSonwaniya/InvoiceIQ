@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -144,9 +145,15 @@ def list_samples():
     return _load_manifest()
 
 
+def _sanitize_filename(name: Optional[str]) -> str:
+    base = Path(name or "invoice.pdf").name
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ()]", "_", base).strip()
+    return (cleaned or "invoice.pdf")[:180]
+
+
 @router.post("/runs", status_code=202)
 async def upload_and_run(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    raw_name = Path(file.filename or "invoice.pdf").name
+    raw_name = _sanitize_filename(file.filename)
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES + 1024:
         # Let intake stage still record an orderly rejection for oversized files,

@@ -1,14 +1,34 @@
-"""Reference data for the demo: approved-vendor master and open purchase orders.
+"""Reference data seeding and safe demo reset utilities.
 
-Usage:  python -m app.seed --reset   (drops & recreates all tables, loads seed data)
+Separates:
+- `ensure_seeded()` — safe, idempotent startup seeding (never drops tables or data).
+- `reset_demo_data()` — clears demo records cleanly in FK order and reseeds without dropping schema.
+- `reset_database()` — drops & recreates tables (SQLite / dev only; blocked on PostgreSQL
+  unless ALLOW_DESTRUCTIVE_RESET=true).
+
+Usage:
+  python -m app.seed            # idempotent seed if empty
+  python -m app.seed --reset    # reset demo data and reseed
 """
+from __future__ import annotations
+
 import argparse
 import logging
 from datetime import date
 from decimal import Decimal
 
+from app.config import ALLOW_DESTRUCTIVE_RESET, AUTO_SEED_DEMO, IS_POSTGRES
 from app.database import Base, SessionLocal, engine
-from app.models import AuditEvent, PurchaseOrder, Vendor
+from app.models import (
+    AuditEvent,
+    ExtractionCache,
+    Invoice,
+    InvoiceLine,
+    ProcessingRun,
+    PurchaseOrder,
+    RunStep,
+    Vendor,
+)
 from app.normalize import normalize_company
 
 log = logging.getLogger(__name__)
@@ -49,24 +69,75 @@ PURCHASE_ORDERS = [
 
 
 def seed(session) -> None:
+    """Idempotent seed: inserts missing reference vendors and POs without duplicating."""
     by_key = {}
+    inserted_vendors = 0
     for v in VENDORS:
-        vendor = Vendor(name=v["name"], normalized_name=normalize_company(v["name"]),
-                        aliases=v["aliases"], gstin=v["gstin"], status=v["status"])
+        existing = session.query(Vendor).filter_by(gstin=v["gstin"]).first()
+        if existing:
+            by_key[v["key"]] = existing
+            continue
+        vendor = Vendor(
+            name=v["name"],
+            normalized_name=normalize_company(v["name"]),
+            aliases=v["aliases"],
+            gstin=v["gstin"],
+            status=v["status"],
+        )
         session.add(vendor)
         by_key[v["key"]] = vendor
+        inserted_vendors += 1
     session.flush()
+
+    inserted_pos = 0
     for po in PURCHASE_ORDERS:
-        session.add(PurchaseOrder(
-            po_number=po["po_number"], vendor_id=by_key[po["vendor"]].id,
-            amount=Decimal(po["amount"]), description=po["description"],
-            status=po.get("status", "open"), issued_on=po["issued_on"]))
-    session.add(AuditEvent(actor="system", action="demo_data_seeded",
-                           details={"vendors": len(VENDORS), "purchase_orders": len(PURCHASE_ORDERS)}))
+        if session.query(PurchaseOrder).filter_by(po_number=po["po_number"]).first():
+            continue
+        session.add(
+            PurchaseOrder(
+                po_number=po["po_number"],
+                vendor_id=by_key[po["vendor"]].id,
+                amount=Decimal(po["amount"]),
+                description=po["description"],
+                status=po.get("status", "open"),
+                issued_on=po["issued_on"],
+            )
+        )
+        inserted_pos += 1
+
+    if inserted_vendors or inserted_pos:
+        session.add(
+            AuditEvent(
+                actor="system",
+                action="demo_data_seeded",
+                details={"vendors": inserted_vendors, "purchase_orders": inserted_pos},
+            )
+        )
     session.commit()
 
 
+def reset_demo_data() -> None:
+    """Clear transactional & demo rows in FK-safe order and reseed without dropping schema."""
+    with SessionLocal() as session:
+        session.query(AuditEvent).delete()
+        session.query(InvoiceLine).delete()
+        session.query(Invoice).delete()
+        session.query(RunStep).delete()
+        session.query(ProcessingRun).delete()
+        session.query(PurchaseOrder).delete()
+        session.query(Vendor).delete()
+        session.query(ExtractionCache).delete()
+        session.commit()
+        seed(session)
+
+
 def reset_database() -> None:
+    """Drop and recreate all tables. Blocked on PostgreSQL unless ALLOW_DESTRUCTIVE_RESET=true."""
+    if IS_POSTGRES and not ALLOW_DESTRUCTIVE_RESET:
+        raise RuntimeError(
+            "Refusing destructive drop_all on PostgreSQL. "
+            "Use reset_demo_data() or set ALLOW_DESTRUCTIVE_RESET=true explicitly."
+        )
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as session:
@@ -74,7 +145,13 @@ def reset_database() -> None:
 
 
 def ensure_seeded() -> None:
+    """Safe startup initialization: creates missing tables (if not migrated yet) and
+    idempotently seeds reference vendors/POs when AUTO_SEED_DEMO is enabled.
+    Never drops tables or deletes existing data.
+    """
     Base.metadata.create_all(bind=engine)
+    if not AUTO_SEED_DEMO:
+        return
     with SessionLocal() as session:
         if session.query(Vendor).count() == 0:
             seed(session)
@@ -82,11 +159,12 @@ def ensure_seeded() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--reset", action="store_true", help="drop all data and reseed")
+    parser.add_argument("--reset", action="store_true", help="clear demo data and reseed")
     args = parser.parse_args()
     if args.reset:
-        reset_database()
-        print("Database reset and seeded.")
+        Base.metadata.create_all(bind=engine)
+        reset_demo_data()
+        print("Demo data reset and reseeded.")
     else:
         ensure_seeded()
         print("Database ensured.")

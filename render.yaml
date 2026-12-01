@@ -6,9 +6,15 @@ services:
     plan: free
     healthCheckPath: /api/health
     envVars:
-      - key: DEMO_MODE
-        value: "true"
-      - key: STAGE_MIN_VISIBLE_MS
-        value: "350"
+      - key: DATABASE_URL
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: AUTO_SEED_DEMO
+        value: "true"
+      - key: DEMO_MODE
+        value: "true"
+      - key: ALLOW_DESTRUCTIVE_RESET
+        value: "false"
+      - key: STAGE_MIN_VISIBLE_MS
+        value: "350"

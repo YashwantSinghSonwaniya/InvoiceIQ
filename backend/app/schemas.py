@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ReviewRequest(BaseModel):
@@ -13,6 +13,8 @@ class ReviewRequest(BaseModel):
 
 
 class RunStepOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     seq: int
     stage_key: str
@@ -23,11 +25,10 @@ class RunStepOut(BaseModel):
     started_at: Optional[datetime] = None
     duration_ms: Optional[int] = None
 
-    class Config:
-        from_attributes = True
-
 
 class RunSummaryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     filename_original: str
     source: str
@@ -43,19 +44,15 @@ class RunSummaryOut(BaseModel):
     finished_at: Optional[datetime] = None
     duration_ms: Optional[int] = None
 
-    class Config:
-        from_attributes = True
-
 
 class InvoiceLineOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     line_no: int
     description: str
     quantity: Optional[float] = None
     unit_price: Optional[float] = None
     amount: Optional[float] = None
-
-    class Config:
-        from_attributes = True
 
 
 class InvoiceOut(BaseModel):

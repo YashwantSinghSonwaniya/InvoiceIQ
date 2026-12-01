@@ -25,6 +25,8 @@ export function RunInspector({ run, steps = [], streaming, onReviewed, notify })
   const poDetails = stepMap.po_match?.details || stepMap.po_identify?.details || null;
   const extractDetails = stepMap.extract?.details || {};
   const invoice = run?.invoice || null;
+  const sourceType = invoice?.source_type || stepMap.text_layer?.details?.source_type || "";
+  const extractMethod = invoice?.extraction_method || extractDetails.method || "";
 
   const handleReview = async (action) => {
     if (!invoice) return;
@@ -166,15 +168,11 @@ export function RunInspector({ run, steps = [], streaming, onReviewed, notify })
               <div className="sub-head">
                 <h4>Extracted Invoice Data</h4>
                 <div className="meta-chips">
-                  {(invoice?.source_type || stepMap.text_layer?.details?.source_type) && (
-                    <span className="chip">
-                      Source: {(invoice?.source_type || stepMap.text_layer?.details?.source_type).toUpperCase()}
-                    </span>
+                  {sourceType && (
+                    <span className="chip">Source: {sourceType.toUpperCase()}</span>
                   )}
-                  {(invoice?.extraction_method || extractDetails.method) && (
-                    <span className="chip">
-                      Extractor: {(invoice?.extraction_method || extractDetails.method).toUpperCase()}
-                    </span>
+                  {extractMethod && (
+                    <span className="chip">Extractor: {extractMethod.toUpperCase()}</span>
                   )}
                 </div>
               </div>
@@ -283,47 +281,36 @@ export function RunInspector({ run, steps = [], streaming, onReviewed, notify })
                     </strong>
                   </div>
                 </div>
-                {poDetails.po_amount > 0 && (
-                  <div className="po-bar-wrap">
-                    <div className="po-bar-labels">
-                      <span>PO Utilisation</span>
-                      <span className="num">
-                        {Math.min(
-                          100,
-                          Math.round(
-                            ((Number(poDetails.invoiced_before || 0) +
-                              Number(poDetails.invoice_amount || 0)) /
-                              Number(poDetails.po_amount)) *
-                              100
-                          )
-                        )}
-                        % of {formatMoney(poDetails.po_amount)}
-                      </span>
+                {poDetails.po_amount > 0 && (() => {
+                  const poAmt = Number(poDetails.po_amount);
+                  const prevAmt = Number(poDetails.invoiced_before || 0);
+                  const curAmt = Number(poDetails.invoice_amount || 0);
+                  const totalPct = Math.round(((prevAmt + curAmt) / poAmt) * 1000) / 10;
+                  const prevBar = Math.min(100, (prevAmt / poAmt) * 100);
+                  const curBar = Math.min(100 - prevBar, (curAmt / poAmt) * 100);
+                  return (
+                    <div className="po-bar-wrap">
+                      <div className="po-bar-labels">
+                        <span>PO Utilisation</span>
+                        <span className="num">
+                          {totalPct}% of {formatMoney(poAmt)}
+                          {totalPct > 100 && poDetails.within_tolerance && (
+                            <span className="chip-sm">within tolerance</span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="progress-track">
+                        <div className="progress-fill fill-blue" style={{ width: `${prevBar}%` }} />
+                        <div
+                          className={`progress-fill ${
+                            poDetails.within_tolerance === false ? "fill-red" : "fill-green"
+                          }`}
+                          style={{ width: `${curBar}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="progress-track">
-                      <div
-                        className="progress-fill fill-blue"
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            (Number(poDetails.invoiced_before || 0) / Number(poDetails.po_amount)) * 100
-                          )}%`,
-                        }}
-                      />
-                      <div
-                        className={`progress-fill ${
-                          poDetails.within_tolerance === false ? "fill-red" : "fill-green"
-                        }`}
-                        style={{
-                          width: `${Math.min(
-                            100,
-                            (Number(poDetails.invoice_amount || 0) / Number(poDetails.po_amount)) * 100
-                          )}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </section>
             )}
 

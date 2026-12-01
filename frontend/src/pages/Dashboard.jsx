@@ -22,6 +22,7 @@ import { formatDateTime, formatDuration, formatMoney } from "../utils/format";
 
 const PIE_COLORS = {
   AUTO_APPROVED: "#16a34a",
+  APPROVED: "#0f766e",
   NEEDS_REVIEW: "#d97706",
   REJECTED: "#dc2626",
 };
@@ -48,7 +49,7 @@ export function Dashboard({ notify }) {
     load();
   }, [load]);
 
-  const pieData = (stats?.by_decision || []).filter((d) => d.value > 0);
+  const pieData = (stats?.by_status || stats?.by_decision || []).filter((d) => d.value > 0);
 
   return (
     <div className="page">
@@ -123,8 +124,8 @@ export function Dashboard({ notify }) {
         <div className="card">
           <div className="card-header">
             <div>
-              <h3>Decision Outcomes</h3>
-              <p className="muted-sm">Deterministic rule engine breakdown across runs</p>
+              <h3>Active Invoice Statuses</h3>
+              <p className="muted-sm">Current non-archived invoice outcomes (matches Review Queue)</p>
             </div>
           </div>
           {pieData.length > 0 ? (
@@ -186,6 +187,11 @@ export function Dashboard({ notify }) {
                   </div>
                   <span className="num muted-sm">
                     {formatMoney(po.invoiced)} / {formatMoney(po.amount)} ({po.utilisation_pct}%)
+                    {po.has_approved_overage && (
+                      <span className="chip-sm" title="Approved within configured PO tolerance">
+                        +{formatMoney(po.overage_amount)} within tol.
+                      </span>
+                    )}
                   </span>
                 </div>
                 <div className="progress-track">

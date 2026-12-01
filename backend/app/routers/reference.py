@@ -4,16 +4,17 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.analytics import get_analytics_summary
 from app.config import DEMO_KEY, DEMO_MODE, LLM_MODEL, TOLERANCE_ABS, TOLERANCE_PCT
-from app.database import get_db
+from app.database import engine, get_db
 from app.extractors.llm import is_llm_configured
 from app.models import AuditEvent, Invoice, PurchaseOrder, Vendor
 from app.pipeline.stages import is_tesseract_available
-from app.seed import reset_database
-from app.services.invoice_state import compute_po_balances
+from app.seed import reset_demo_data
+from app.services.invoice_state import compute_po_metrics
 
 router = APIRouter(prefix="/api", tags=["reference"])
 
@@ -40,9 +41,7 @@ def list_purchase_orders(db: Session = Depends(get_db)):
     pos = db.query(PurchaseOrder).order_by(PurchaseOrder.po_number.asc()).all()
     out = []
     for po in pos:
-        invoiced, remaining = compute_po_balances(db, po)
-        amt = float(po.amount)
-        pct = round(float(invoiced) / amt * 100, 1) if amt > 0 else 0.0
+        metrics = compute_po_metrics(db, po)
         out.append({
             "id": po.id,
             "po_number": po.po_number,
@@ -50,10 +49,12 @@ def list_purchase_orders(db: Session = Depends(get_db)):
             "vendor_name": po.vendor.name if po.vendor else "—",
             "description": po.description,
             "currency": po.currency,
-            "amount": amt,
-            "invoiced_amount": float(invoiced),
-            "remaining_amount": float(remaining),
-            "utilisation_pct": pct,
+            "amount": float(metrics["po_amount"]),
+            "invoiced_amount": float(metrics["invoiced_amount"]),
+            "remaining_amount": float(metrics["remaining_amount"]),
+            "overage_amount": float(metrics["overage_amount"]),
+            "utilisation_pct": metrics["utilisation_pct"],
+            "has_approved_overage": metrics["has_approved_overage"],
             "tolerance_pct": float(po.tolerance_pct) if po.tolerance_pct is not None else float(TOLERANCE_PCT),
             "tolerance_abs": float(po.tolerance_abs) if po.tolerance_abs is not None else float(TOLERANCE_ABS),
             "status": po.status,
@@ -110,11 +111,13 @@ def analytics_summary(db: Session = Depends(get_db)):
 
 @router.get("/health")
 def health(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
     vendor_count = db.query(Vendor).count()
     po_count = db.query(PurchaseOrder).count()
     return {
         "status": "ok",
         "db": "connected",
+        "db_dialect": engine.dialect.name,
         "vendors": vendor_count,
         "purchase_orders": po_count,
         "llm_configured": is_llm_configured(),
@@ -134,5 +137,5 @@ def reset_demo(x_demo_key: Optional[str] = Header(default=None)):
         raise HTTPException(status_code=403, detail="Demo reset is disabled outside DEMO_MODE")
     if DEMO_KEY and x_demo_key != DEMO_KEY:
         raise HTTPException(status_code=403, detail="Invalid X-Demo-Key")
-    reset_database()
+    reset_demo_data()
     return {"status": "reset", "message": "Demo database reseeded cleanly"}

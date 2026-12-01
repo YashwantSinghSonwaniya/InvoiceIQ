@@ -1,6 +1,7 @@
 """Pipeline orchestrator: executes all 12 stages in a background thread,
-persisting every RunStep to SQLite in real time so SSE streams and replay
-reflect exact backend execution.
+persisting every RunStep to the database in real time so SSE streams and replay
+reflect exact backend execution. Concurrency-safe PO balance checks prevent
+simultaneous split invoices from double-consuming the same PO balance.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
 
-from app.config import STAGE_MIN_VISIBLE_MS
+from app.config import STAGE_MIN_VISIBLE_MS, TOLERANCE_ABS, TOLERANCE_PCT
 from app.database import SessionLocal
 from app.models import (
     AuditEvent,
@@ -24,7 +25,7 @@ from app.models import (
     RunStep,
     utcnow,
 )
-from app.normalize import to_money
+from app.normalize import CENT, money_str, to_money
 from app.pipeline.decision import evaluate_decision
 from app.pipeline.stages import (
     stage_decision,
@@ -40,7 +41,12 @@ from app.pipeline.stages import (
     stage_vendor,
 )
 from app.pipeline.types import PipelineContext, STAGE_CATALOG, StageResult
-from app.services.invoice_state import refresh_po_status
+from app.services.invoice_state import (
+    compute_po_balances,
+    lock_po_row,
+    po_lock,
+    refresh_po_status,
+)
 
 log = logging.getLogger(__name__)
 
@@ -51,9 +57,46 @@ _DECISION_TO_STATUS = {
 }
 
 
+def _reverify_po_balance_under_lock(ctx: PipelineContext, db: Session, po: PurchaseOrder) -> None:
+    """Re-verify PO remaining balance inside the PO lock right before persisting an
+    AUTO_APPROVED invoice. Prevents two concurrent split invoices from both seeing
+    the same stale remaining balance and over-consuming the PO.
+    """
+    if ctx.decision != "AUTO_APPROVED":
+        return
+
+    inv_total = ctx.normalized.total or Decimal("0.00")
+    invoiced_now, remaining_now = compute_po_balances(db, po)
+    tol_pct = Decimal(str(po.tolerance_pct)) if po.tolerance_pct is not None else TOLERANCE_PCT
+    tol_abs = Decimal(str(po.tolerance_abs)) if po.tolerance_abs is not None else TOLERANCE_ABS
+
+    overage = (inv_total - remaining_now).quantize(CENT)
+    allowed_overage = min((remaining_now * tol_pct / Decimal("100")).quantize(CENT), tol_abs)
+
+    if po.status in ("closed", "fully_invoiced") or overage > allowed_overage:
+        var_pct = float((overage / remaining_now * Decimal("100")).quantize(CENT)) if remaining_now > 0 else 100.0
+        msg = (
+            f"Concurrent PO balance update: invoice {money_str(inv_total)} exceeds current remaining "
+            f"balance {money_str(remaining_now)} on {po.po_number} by {money_str(overage)} "
+            f"({var_pct:+.1f}%, tolerance {float(tol_pct):.1f}% capped at {money_str(tol_abs)}). "
+            f"Routed to human review."
+        )
+        ctx.add_finding("R08", "fail", "OVER_TOLERANCE", msg, {
+            "po_number": po.po_number,
+            "invoiced_before": str(invoiced_now),
+            "remaining_before": str(remaining_now),
+            "invoice_amount": str(inv_total),
+            "concurrent_recheck": True,
+        })
+        decision, headline, explanation, fired = evaluate_decision(ctx)
+        ctx.decision = decision
+        ctx.headline = headline
+        ctx.explanation = explanation
+        ctx.fired_rules = fired
+
+
 def _stage_persist(ctx: PipelineContext, db: Session) -> StageResult:
     norm = ctx.normalized
-    status = _DECISION_TO_STATUS.get(ctx.decision, "needs_review")
     vendor_id = ctx.vendor_match.get("vendor_id") if ctx.vendor_match and ctx.vendor_match.get("matched") else None
     po_id = ctx.po_match.get("po_id") if ctx.po_match and ctx.po_match.get("matched") else None
     po_match_type = ctx.po_match.get("match_type") if ctx.po_match else "none"
@@ -61,76 +104,81 @@ def _stage_persist(ctx: PipelineContext, db: Session) -> StageResult:
     is_dup = ctx.duplicate_exact is not None
     dup_of = ctx.duplicate_exact.get("original_invoice_id") if ctx.duplicate_exact else None
 
-    invoice = Invoice(
-        run_id=ctx.run_id,
-        vendor_id=vendor_id,
-        vendor_name_raw=norm.vendor_name,
-        vendor_gstin=norm.vendor_gstin,
-        invoice_number=norm.invoice_number,
-        invoice_number_norm=norm.invoice_number_norm,
-        invoice_date=norm.invoice_date,
-        due_date=norm.due_date,
-        currency=norm.currency,
-        subtotal=norm.subtotal,
-        discount=norm.discount,
-        tax_total=norm.tax_total,
-        cgst=norm.cgst,
-        sgst=norm.sgst,
-        igst=norm.igst,
-        round_off=norm.round_off,
-        total=norm.total,
-        tax_inclusive=norm.tax_inclusive,
-        po_number_raw=norm.po_number,
-        po_id=po_id,
-        po_match_type=po_match_type,
-        file_sha256=ctx.file_sha256,
-        source_type=ctx.source_type,
-        extraction_method=ctx.extraction_method,
-        decision=ctx.decision,
-        status=status,
-        is_duplicate=is_dup,
-        duplicate_of_id=dup_of,
-    )
-    db.add(invoice)
-    db.flush()
+    with po_lock(po_id):
+        po = lock_po_row(db, po_id) if po_id else None
+        if po is not None:
+            _reverify_po_balance_under_lock(ctx, db, po)
 
-    for li in norm.line_items:
-        db.add(
-            InvoiceLine(
-                invoice_id=invoice.id,
-                line_no=li.get("line_no", 1),
-                description=li.get("description", ""),
-                quantity=Decimal(str(li["quantity"])) if li.get("quantity") is not None else None,
-                unit_price=to_money(li.get("unit_price")),
-                amount=to_money(li.get("amount")),
-            )
+        status = _DECISION_TO_STATUS.get(ctx.decision, "needs_review")
+
+        invoice = Invoice(
+            run_id=ctx.run_id,
+            vendor_id=vendor_id,
+            vendor_name_raw=norm.vendor_name,
+            vendor_gstin=norm.vendor_gstin,
+            invoice_number=norm.invoice_number,
+            invoice_number_norm=norm.invoice_number_norm,
+            invoice_date=norm.invoice_date,
+            due_date=norm.due_date,
+            currency=norm.currency,
+            subtotal=norm.subtotal,
+            discount=norm.discount,
+            tax_total=norm.tax_total,
+            cgst=norm.cgst,
+            sgst=norm.sgst,
+            igst=norm.igst,
+            round_off=norm.round_off,
+            total=norm.total,
+            tax_inclusive=norm.tax_inclusive,
+            po_number_raw=norm.po_number,
+            po_id=po_id,
+            po_match_type=po_match_type,
+            file_sha256=ctx.file_sha256,
+            source_type=ctx.source_type,
+            extraction_method=ctx.extraction_method,
+            decision=ctx.decision,
+            status=status,
+            is_duplicate=is_dup,
+            duplicate_of_id=dup_of,
         )
+        db.add(invoice)
+        db.flush()
 
-    if po_id and status == "auto_approved":
-        po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id).first()
-        if po:
+        for li in norm.line_items:
+            db.add(
+                InvoiceLine(
+                    invoice_id=invoice.id,
+                    line_no=li.get("line_no", 1),
+                    description=li.get("description", ""),
+                    quantity=Decimal(str(li["quantity"])) if li.get("quantity") is not None else None,
+                    unit_price=to_money(li.get("unit_price")),
+                    amount=to_money(li.get("amount")),
+                )
+            )
+
+        if po is not None and status == "auto_approved":
             refresh_po_status(db, po)
 
-    db.add(
-        AuditEvent(
-            run_id=ctx.run_id,
-            invoice_id=invoice.id,
-            actor="system",
-            action=f"system_{status}",
-            from_status="processing",
-            to_status=status,
-            details={
-                "decision": ctx.decision,
-                "headline": ctx.headline,
-                "invoice_number": norm.invoice_number,
-                "vendor": norm.vendor_name,
-                "total": str(norm.total) if norm.total is not None else None,
-                "po_number": ctx.po_match.get("po_number") if ctx.po_match else None,
-            },
+        db.add(
+            AuditEvent(
+                run_id=ctx.run_id,
+                invoice_id=invoice.id,
+                actor="system",
+                action=f"system_{status}",
+                from_status="processing",
+                to_status=status,
+                details={
+                    "decision": ctx.decision,
+                    "headline": ctx.headline,
+                    "invoice_number": norm.invoice_number,
+                    "vendor": norm.vendor_name,
+                    "total": str(norm.total) if norm.total is not None else None,
+                    "po_number": ctx.po_match.get("po_number") if ctx.po_match else None,
+                },
+            )
         )
-    )
-    db.commit()
-    ctx.invoice_id = invoice.id
+        db.commit()
+        ctx.invoice_id = invoice.id
 
     return StageResult(
         "passed",
@@ -220,8 +268,6 @@ def execute_run_sync(
             for key, _label in STAGE_CATALOG:
                 step = step_by_key[key]
 
-                # When a terminal failure occurs (e.g. invalid PDF, exact duplicate, unapproved vendor),
-                # skip intermediate business stages but still run decision + persist.
                 if short_circuit and key not in ("risk", "decision", "persist"):
                     step.status = "skipped"
                     step.summary = "Skipped due to earlier blocking rule"
@@ -237,6 +283,7 @@ def execute_run_sync(
                 try:
                     result = STAGE_HANDLERS[key](ctx, db)
                 except Exception as exc:
+                    db.rollback()
                     log.exception("Stage %s crashed on run %s", key, run_id)
                     ctx.add_finding(
                         "R09",
@@ -251,7 +298,6 @@ def execute_run_sync(
                     )
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
-                # Optional honest UI pacing in demo mode (does NOT alter recorded duration_ms)
                 if min_visible > 0 and elapsed_ms < min_visible:
                     time.sleep((min_visible - elapsed_ms) / 1000.0)
 
@@ -281,20 +327,22 @@ def execute_run_sync(
             db.refresh(run)
             return run
         except Exception as exc:
+            db.rollback()
             log.exception("Fatal orchestrator failure on run %s", run_id)
             decision, headline, explanation, fired = evaluate_decision(ctx)
-            run.status = "failed"
-            run.decision = decision or "NEEDS_REVIEW"
-            run.headline = headline or "Processing Failed — Needs Review"
-            run.explanation = explanation or f"Unexpected error ({type(exc).__name__})."
-            run.reasons = fired
-            run.finished_at = utcnow()
-            run.duration_ms = int((time.perf_counter() - t_run_start) * 1000)
-            db.commit()
-            db.refresh(run)
+            run = db.query(ProcessingRun).filter(ProcessingRun.id == run_id).first()
+            if run:
+                run.status = "failed"
+                run.decision = decision or "NEEDS_REVIEW"
+                run.headline = headline or "Processing Failed — Needs Review"
+                run.explanation = explanation or f"Unexpected error ({type(exc).__name__})."
+                run.reasons = fired
+                run.finished_at = utcnow()
+                run.duration_ms = int((time.perf_counter() - t_run_start) * 1000)
+                db.commit()
+                db.refresh(run)
             return run
         finally:
-            # Clean up temporary incoming upload file (canonical copy lives in UPLOAD_DIR/<sha256>.pdf)
             try:
                 if incoming_path.parent.name == "incoming" and incoming_path.exists():
                     incoming_path.unlink()

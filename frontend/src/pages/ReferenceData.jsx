@@ -6,7 +6,7 @@ import {
   getVendors,
 } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatDate, formatMoney } from "../utils/format";
+import { formatMoney } from "../utils/format";
 
 export function ReferenceData({ notify }) {
   const [vendors, setVendors] = useState([]);
@@ -88,7 +88,12 @@ export function ReferenceData({ notify }) {
                         style={{ width: `${Math.min(100, po.utilisation_pct)}%` }}
                       />
                     </div>
-                    <span className="muted-xs num">{po.utilisation_pct}%</span>
+                    <span className="muted-xs num">
+                      {po.utilisation_pct}%
+                      {po.has_approved_overage && (
+                        <> · +{formatMoney(po.overage_amount)} within tol.</>
+                      )}
+                    </span>
                   </td>
                   <td className="muted-sm">
                     {po.tolerance_pct}% (cap {formatMoney(po.tolerance_abs)})

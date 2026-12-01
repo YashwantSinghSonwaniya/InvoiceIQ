@@ -106,6 +106,8 @@ function Shell() {
               <span>API: {health?.status === "ok" ? "Connected" : "Offline"}</span>
             </div>
             <div className="health-meta">
+              <span>DB: {health?.db_dialect === "postgresql" ? "Neon PG" : "SQLite"}</span>
+              <span>·</span>
               <span>AI: {health?.llm_configured ? "Gemini" : "Rules"}</span>
               <span>·</span>
               <span>OCR: {health?.ocr_available ? "Tesseract" : health?.llm_configured ? "Vision" : "Off"}</span>
