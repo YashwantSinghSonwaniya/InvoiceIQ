@@ -84,6 +84,14 @@ ALLOW_DESTRUCTIVE_RESET = _bool("ALLOW_DESTRUCTIVE_RESET", False)
 # the next stage; the real measured duration of every stage is stored and shown.
 STAGE_MIN_VISIBLE_MS = int(os.getenv("STAGE_MIN_VISIBLE_MS", "450" if DEMO_MODE else "0"))
 
+# Cloudflare R2 (S3-compatible private object storage; optional — falls back to local disk)
+R2_ACCOUNT_ID = os.getenv("R2_ACCOUNT_ID", "").strip()
+R2_ACCESS_KEY_ID = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+R2_SECRET_ACCESS_KEY = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+R2_BUCKET = os.getenv("R2_BUCKET", "").strip()
+R2_PREFIX = os.getenv("R2_PREFIX", "invoices").strip().strip("/")
+R2_ENABLED = all([R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET])
+
 CORS_ORIGINS = [o.strip() for o in os.getenv(
     "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip()]
 

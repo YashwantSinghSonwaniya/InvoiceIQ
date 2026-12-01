@@ -16,6 +16,7 @@ from app.models import AuditEvent, Invoice, ProcessingRun, PurchaseOrder, Vendor
 from app.pipeline.stages import is_tesseract_available
 from app.seed import reset_demo_data
 from app.services.invoice_state import compute_po_metrics
+from app.storage import is_r2_configured
 
 router = APIRouter(prefix="/api", tags=["reference"])
 
@@ -135,6 +136,7 @@ def health(db: Session = Depends(get_db)):
         "llm_configured": is_llm_configured(),
         "llm_model": LLM_MODEL if is_llm_configured() else None,
         "ocr_available": is_tesseract_available(),
+        "storage_backend": "r2" if is_r2_configured() else "local",
         "demo_mode": DEMO_MODE,
         "reset_enabled": bool(DEMO_MODE and DEMO_KEY),
         "policy": {

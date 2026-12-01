@@ -308,7 +308,7 @@ def execute_run_sync(
 
                 if key == "intake" and ctx.file_sha256:
                     run.file_sha256 = ctx.file_sha256
-                    run.file_path = str(ctx.stored_path) if ctx.stored_path else None
+                    run.file_path = ctx.stored_ref or (str(ctx.stored_path) if ctx.stored_path else None)
 
                 db.commit()
 

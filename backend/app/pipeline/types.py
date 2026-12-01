@@ -82,6 +82,7 @@ class PipelineContext:
     filename_original: str
     incoming_path: Path
     stored_path: Optional[Path] = None
+    stored_ref: Optional[str] = None
     file_sha256: Optional[str] = None
     file_size: int = 0
     page_count: int = 0

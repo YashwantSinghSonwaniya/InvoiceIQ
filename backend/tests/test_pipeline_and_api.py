@@ -812,3 +812,233 @@ def test_reset_demo_data_atomic_preserves_schema_and_rolls_back_on_failure():
         assert db.query(Invoice).count() == 0
 
 
+# ---------------------------------------------------------------------------
+# 10. Cloudflare R2 storage abstraction, streaming, 503 vs 404, and fallbacks
+# ---------------------------------------------------------------------------
+class _FakeR2Body:
+    def __init__(self, data: bytes):
+        self._data = data
+        self.closed = False
+
+    def iter_chunks(self, chunk_size: int = 65536):
+        for i in range(0, len(self._data), chunk_size):
+            yield self._data[i : i + chunk_size]
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeR2ClientError(Exception):
+    def __init__(self, code: str, status: int):
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+
+class _FakeR2Client:
+    def __init__(self):
+        self.objects = {}
+        self.put_calls = 0
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise _FakeR2ClientError("404", 404)
+        return {"ContentLength": len(self.objects[Key])}
+
+    def put_object(self, Bucket, Key, Body, ContentType="application/pdf"):
+        self.put_calls += 1
+        self.objects[Key] = Body
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise _FakeR2ClientError("NoSuchKey", 404)
+        data = self.objects[Key]
+        return {"Body": _FakeR2Body(data), "ContentLength": len(data)}
+
+
+def test_r2_storage_upload_dedup_and_streaming_retrieval():
+    """R2 upload stores r2://invoices/<sha256>.pdf, skips redundant put_object on duplicates,
+    and streams PDF bytes through GET /api/runs/{id}/file even when local disk copy is absent.
+    """
+    client = TestClient(app)
+    fake_r2 = _FakeR2Client()
+    pdf = SAMPLES_DIR / "01_northwind_INV-2026-0042.pdf"
+    pdf_bytes = pdf.read_bytes()
+
+    with patch("app.storage.R2_ENABLED", True), \
+         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
+         patch("app.storage._get_r2_client", return_value=fake_r2), \
+         patch("app.routers.reference.is_r2_configured", return_value=True), \
+         patch("app.routers.runs.is_r2_configured", return_value=True):
+
+        assert client.get("/api/health").json()["storage_backend"] == "r2"
+
+        with SessionLocal() as db:
+            run = create_run(db, "northwind_upload.pdf", source="upload")
+        done = execute_run_sync(run.id, pdf, "northwind_upload.pdf", pace_ms=0)
+        assert done.decision == "AUTO_APPROVED"
+        assert done.file_path.startswith("r2://invoices/")
+        assert fake_r2.put_calls == 1
+
+        # Second put of identical bytes is deduplicated via head_object
+        from app.storage import put_pdf
+        ref2, backend2, warn2 = put_pdf(done.file_sha256, pdf_bytes)
+        assert ref2 == done.file_path
+        assert backend2 == "r2"
+        assert warn2 is None
+        assert fake_r2.put_calls == 1  # no duplicate put_object
+
+        # Remove local cached copy to prove streaming comes from R2
+        from app.config import UPLOAD_DIR
+        local_copy = UPLOAD_DIR / f"{done.file_sha256}.pdf"
+        local_copy.unlink(missing_ok=True)
+
+        resp = client.get(f"/api/runs/{done.id}/file")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("application/pdf")
+        assert resp.content == pdf_bytes
+
+
+def test_r2_retrieval_returns_503_on_outage_and_404_on_missing():
+    """Temporary R2 connectivity failure returns HTTP 503; genuinely missing object returns HTTP 404."""
+    client = TestClient(app)
+    with SessionLocal() as db:
+        r = ProcessingRun(
+            filename_original="uploaded.pdf",
+            source="upload",
+            status="completed",
+            file_sha256="deadbeef" * 8,
+            file_path="r2://invoices/" + ("deadbeef" * 8) + ".pdf",
+        )
+        db.add(r)
+        db.commit()
+        run_id = r.id
+
+    # 1. Transient outage -> HTTP 503
+    class _BrokenR2:
+        def get_object(self, Bucket, Key):
+            raise ConnectionError("R2 endpoint unreachable")
+
+    with patch("app.storage.R2_ENABLED", True), \
+         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
+         patch("app.storage._get_r2_client", return_value=_BrokenR2()), \
+         patch("app.routers.runs.is_r2_configured", return_value=True):
+        resp_503 = client.get(f"/api/runs/{run_id}/file")
+        assert resp_503.status_code == 503
+
+    # 2. Genuinely missing object (NoSuchKey) -> HTTP 404
+    empty_r2 = _FakeR2Client()
+    with patch("app.storage.R2_ENABLED", True), \
+         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
+         patch("app.storage._get_r2_client", return_value=empty_r2), \
+         patch("app.routers.runs.is_r2_configured", return_value=True):
+        resp_404 = client.get(f"/api/runs/{run_id}/file")
+        assert resp_404.status_code == 404
+
+
+def test_r2_upload_failure_falls_back_to_local_storage_without_leaking_secrets():
+    """If R2 fails during stage_intake, pipeline falls back cleanly to local storage and completes."""
+    pdf = SAMPLES_DIR / "01_northwind_INV-2026-0042.pdf"
+
+    class _FailingPutR2:
+        def head_object(self, Bucket, Key):
+            raise ConnectionError("timeout")
+
+    with patch("app.storage.R2_ENABLED", True), \
+         patch("app.storage.R2_BUCKET", "secret-bucket-name"), \
+         patch("app.storage.R2_SECRET_ACCESS_KEY", "super-secret-r2-key"), \
+         patch("app.storage._get_r2_client", return_value=_FailingPutR2()):
+        with SessionLocal() as db:
+            run = create_run(db, "fallback_test.pdf", source="upload")
+        done = execute_run_sync(run.id, pdf, "fallback_test.pdf", pace_ms=0)
+
+    assert done.status == "completed"
+    assert done.decision == "AUTO_APPROVED"
+    assert not done.file_path.startswith("r2://")
+    assert Path(done.file_path).is_file()
+    # Ensure no secrets leaked into intake step details
+    from app.models import RunStep
+    with SessionLocal() as db:
+        intake_step = db.query(RunStep).filter_by(run_id=done.id, stage_key="intake").first()
+        serialized = json.dumps(intake_step.details)
+        assert "super-secret-r2-key" not in serialized
+        assert "secret-bucket-name" not in serialized
+        assert intake_step.details["storage_backend"] == "local"
+
+
+def test_r2_initial_chunk_read_failure_closes_body_and_returns_503():
+    """If get_object() succeeds but reading the first chunk fails, open_r2_stream() closes
+    the body and raises StorageUnavailableError, and GET /api/runs/{id}/file returns HTTP 503.
+    """
+    client = TestClient(app)
+    with SessionLocal() as db:
+        r = ProcessingRun(
+            filename_original="stream_fail.pdf",
+            source="upload",
+            status="completed",
+            file_sha256="cafebabe" * 8,
+            file_path="r2://invoices/" + ("cafebabe" * 8) + ".pdf",
+        )
+        db.add(r)
+        db.commit()
+        run_id = r.id
+
+    class _FailFirstChunkBody:
+        def __init__(self):
+            self.closed = False
+
+        def iter_chunks(self, chunk_size: int = 65536):
+            raise TimeoutError("read timeout on first chunk")
+            yield b""  # pragma: no cover
+
+        def close(self):
+            self.closed = True
+
+    body = _FailFirstChunkBody()
+
+    class _R2Client:
+        def get_object(self, Bucket, Key):
+            return {"Body": body, "ContentLength": 1024}
+
+    with patch("app.storage.R2_ENABLED", True), \
+         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
+         patch("app.storage._get_r2_client", return_value=_R2Client()), \
+         patch("app.routers.runs.is_r2_configured", return_value=True):
+        resp = client.get(f"/api/runs/{run_id}/file")
+        assert resp.status_code == 503
+        assert body.closed is True
+
+
+def test_r2_mid_stream_read_failure_raises_storage_unavailable_and_closes_body():
+    """If reading fails after chunk 1 has been yielded, the generator converts the error
+    to StorageUnavailableError (aborting the incomplete response safely) and closes the body.
+    """
+    from app.storage import StorageUnavailableError, open_r2_stream
+
+    class _MidStreamFailBody:
+        def __init__(self):
+            self.closed = False
+
+        def iter_chunks(self, chunk_size: int = 65536):
+            yield b"%PDF-1.7 first chunk"
+            raise ConnectionError("connection reset mid-stream")
+
+        def close(self):
+            self.closed = True
+
+    body = _MidStreamFailBody()
+
+    class _R2Client:
+        def get_object(self, Bucket, Key):
+            return {"Body": body, "ContentLength": 4096}
+
+    with patch("app.storage.R2_ENABLED", True), \
+         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
+         patch("app.storage._get_r2_client", return_value=_R2Client()):
+        stream, length = open_r2_stream("r2://invoices/sample.pdf")
+        assert length == 4096
+        assert next(stream) == b"%PDF-1.7 first chunk"
+        with pytest.raises(StorageUnavailableError):
+            next(stream)
+        assert body.closed is True
+
+

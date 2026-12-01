@@ -16,6 +16,16 @@ services:
         value: "true"
       - key: DEMO_KEY
         sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_PREFIX
+        value: "invoices"
       - key: ALLOW_DESTRUCTIVE_RESET
         value: "false"
       - key: STAGE_MIN_VISIBLE_MS

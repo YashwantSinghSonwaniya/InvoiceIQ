@@ -12,10 +12,17 @@ from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Uplo
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.config import INCOMING_DIR, MAX_UPLOAD_BYTES, SAMPLES_DIR
+from app.config import INCOMING_DIR, MAX_UPLOAD_BYTES, SAMPLES_DIR, UPLOAD_DIR
 from app.database import SessionLocal, get_db
 from app.models import AuditEvent, Invoice, ProcessingRun, RunStep
 from app.pipeline.orchestrator import create_run, launch_run_async
+from app.storage import (
+    StorageNotFoundError,
+    StorageUnavailableError,
+    is_r2_configured,
+    is_r2_ref,
+    open_r2_stream,
+)
 
 router = APIRouter(prefix="/api", tags=["runs"])
 
@@ -41,14 +48,20 @@ def _serialize_step(s: RunStep) -> Dict[str, Any]:
     }
 
 
-def _resolve_run_pdf_path(run: ProcessingRun) -> Optional[Path]:
-    """Return the PDF path on disk, falling back to the bundled sample PDF for sample runs
-    when ephemeral upload storage (e.g. Render free tier) has been reset across restarts.
+def _resolve_local_or_sample_pdf(run: ProcessingRun) -> Optional[Path]:
+    """Return a local disk PDF path if available:
+    1. Legacy/local `run.file_path` (when not an r2:// ref)
+    2. Cross-host local content-addressed copy `UPLOAD_DIR/<sha256>.pdf`
+    3. Bundled sample PDF in `SAMPLES_DIR` for sample runs
     """
-    if run.file_path:
+    if run.file_path and not is_r2_ref(run.file_path):
         p = Path(run.file_path)
         if p.is_file():
             return p
+    if run.file_sha256:
+        by_hash = UPLOAD_DIR / f"{run.file_sha256}.pdf"
+        if by_hash.is_file():
+            return by_hash
     if run.source == "sample" and run.sample_id:
         entry = next((m for m in _load_manifest() if m.get("id") == run.sample_id), None)
         if entry and entry.get("file"):
@@ -56,6 +69,12 @@ def _resolve_run_pdf_path(run: ProcessingRun) -> Optional[Path]:
             if sample_path.is_file():
                 return sample_path
     return None
+
+
+def _run_has_file(run: ProcessingRun) -> bool:
+    if is_r2_ref(run.file_path) and is_r2_configured():
+        return True
+    return _resolve_local_or_sample_pdf(run) is not None
 
 
 def _serialize_invoice_brief(
@@ -143,7 +162,7 @@ def _serialize_run(
         "explanation": run.explanation,
         "reasons": run.reasons or [],
         "invoice_id": run.invoice_id,
-        "has_file": _resolve_run_pdf_path(run) is not None,
+        "has_file": _run_has_file(run),
         "created_at": run.created_at.isoformat() if run.created_at else None,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
@@ -270,10 +289,35 @@ def get_run_file(run_id: str, db: Session = Depends(get_db)):
     run = db.query(ProcessingRun).filter(ProcessingRun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="PDF file not available for this run")
-    p = _resolve_run_pdf_path(run)
+
+    safe_name = _sanitize_filename(run.filename_original)
+
+    # 1. Stream directly from private Cloudflare R2 when stored as r2://
+    if is_r2_ref(run.file_path):
+        try:
+            stream, content_length = open_r2_stream(run.file_path)
+            headers = {"Content-Disposition": f'inline; filename="{safe_name}"'}
+            if content_length is not None:
+                headers["Content-Length"] = str(content_length)
+            return StreamingResponse(stream, media_type="application/pdf", headers=headers)
+        except StorageUnavailableError:
+            # If a local/sample fallback exists, serve it; otherwise return HTTP 503
+            fallback = _resolve_local_or_sample_pdf(run)
+            if fallback is not None:
+                return FileResponse(fallback, media_type="application/pdf", filename=safe_name)
+            raise HTTPException(
+                status_code=503,
+                detail="Object storage is temporarily unavailable. Please retry shortly.",
+            )
+        except StorageNotFoundError:
+            # Fall through to local / sample fallback before returning 404
+            pass
+
+    # 2. Local filesystem (legacy file_path, UPLOAD_DIR/<sha256>.pdf, or bundled SAMPLES_DIR)
+    p = _resolve_local_or_sample_pdf(run)
     if p is None:
-        raise HTTPException(status_code=404, detail="PDF file not found on disk")
-    return FileResponse(p, media_type="application/pdf", filename=run.filename_original)
+        raise HTTPException(status_code=404, detail="PDF file not found")
+    return FileResponse(p, media_type="application/pdf", filename=safe_name)
 
 
 @router.get("/runs/{run_id}/events")

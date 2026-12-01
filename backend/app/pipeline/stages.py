@@ -43,6 +43,7 @@ from app.normalize import (
 from app.pipeline.decision import evaluate_decision
 from app.pipeline.types import PipelineContext, StageResult
 from app.services.invoice_state import compute_po_balances
+from app.storage import put_pdf
 
 try:
     import pytesseract
@@ -110,16 +111,24 @@ def stage_intake(ctx: PipelineContext, _db) -> StageResult:
         stored.write_bytes(raw)
     ctx.stored_path = stored
 
+    storage_ref, storage_backend, storage_warn = put_pdf(sha, raw, local_path=stored)
+    ctx.stored_ref = storage_ref
+
+    details = {
+        "filename": ctx.filename_original,
+        "sha256": sha[:16] + "…",
+        "pages": ctx.page_count,
+        "size_kb": round(ctx.file_size / 1024, 1),
+        "storage_backend": storage_backend,
+    }
+    if storage_warn:
+        details["storage_note"] = storage_warn
+
     return StageResult(
-        "passed",
+        "warning" if storage_warn else "passed",
         f"Valid PDF ({ctx.page_count} page{'s' if ctx.page_count != 1 else ''}, "
-        f"{ctx.file_size / 1024:.1f} KB)",
-        details={
-            "filename": ctx.filename_original,
-            "sha256": sha[:16] + "…",
-            "pages": ctx.page_count,
-            "size_kb": round(ctx.file_size / 1024, 1),
-        },
+        f"{ctx.file_size / 1024:.1f} KB, stored via {storage_backend.upper()})",
+        details=details,
     )
 
 
