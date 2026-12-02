@@ -19,9 +19,11 @@ from app.pipeline.orchestrator import create_run, launch_run_async
 from app.storage import (
     StorageNotFoundError,
     StorageUnavailableError,
-    is_r2_configured,
-    is_r2_ref,
-    open_r2_stream,
+    is_legacy_r2_ref,
+    is_remote_ref,
+    is_tigris_configured,
+    is_tigris_ref,
+    open_tigris_stream,
 )
 
 router = APIRouter(prefix="/api", tags=["runs"])
@@ -50,11 +52,11 @@ def _serialize_step(s: RunStep) -> Dict[str, Any]:
 
 def _resolve_local_or_sample_pdf(run: ProcessingRun) -> Optional[Path]:
     """Return a local disk PDF path if available:
-    1. Legacy/local `run.file_path` (when not an r2:// ref)
+    1. Legacy/local `run.file_path` (when not a remote tigris:// or r2:// ref)
     2. Cross-host local content-addressed copy `UPLOAD_DIR/<sha256>.pdf`
     3. Bundled sample PDF in `SAMPLES_DIR` for sample runs
     """
-    if run.file_path and not is_r2_ref(run.file_path):
+    if run.file_path and not is_remote_ref(run.file_path):
         p = Path(run.file_path)
         if p.is_file():
             return p
@@ -72,7 +74,7 @@ def _resolve_local_or_sample_pdf(run: ProcessingRun) -> Optional[Path]:
 
 
 def _run_has_file(run: ProcessingRun) -> bool:
-    if is_r2_ref(run.file_path) and is_r2_configured():
+    if is_tigris_ref(run.file_path) and is_tigris_configured():
         return True
     return _resolve_local_or_sample_pdf(run) is not None
 
@@ -292,16 +294,15 @@ def get_run_file(run_id: str, db: Session = Depends(get_db)):
 
     safe_name = _sanitize_filename(run.filename_original)
 
-    # 1. Stream directly from private Cloudflare R2 when stored as r2://
-    if is_r2_ref(run.file_path):
+    # 1. Stream directly from private Tigris Object Storage when stored as tigris://
+    if is_tigris_ref(run.file_path):
         try:
-            stream, content_length = open_r2_stream(run.file_path)
+            stream, content_length = open_tigris_stream(run.file_path)
             headers = {"Content-Disposition": f'inline; filename="{safe_name}"'}
             if content_length is not None:
                 headers["Content-Length"] = str(content_length)
             return StreamingResponse(stream, media_type="application/pdf", headers=headers)
         except StorageUnavailableError:
-            # If a local/sample fallback exists, serve it; otherwise return HTTP 503
             fallback = _resolve_local_or_sample_pdf(run)
             if fallback is not None:
                 return FileResponse(fallback, media_type="application/pdf", filename=safe_name)
@@ -310,10 +311,20 @@ def get_run_file(run_id: str, db: Session = Depends(get_db)):
                 detail="Object storage is temporarily unavailable. Please retry shortly.",
             )
         except StorageNotFoundError:
-            # Fall through to local / sample fallback before returning 404
             pass
 
-    # 2. Local filesystem (legacy file_path, UPLOAD_DIR/<sha256>.pdf, or bundled SAMPLES_DIR)
+    # 2. Legacy r2:// references: never silently query Tigris; serve local/sample copy if present,
+    #    otherwise return a clear, controlled storage error.
+    if is_legacy_r2_ref(run.file_path):
+        fallback = _resolve_local_or_sample_pdf(run)
+        if fallback is not None:
+            return FileResponse(fallback, media_type="application/pdf", filename=safe_name)
+        raise HTTPException(
+            status_code=503,
+            detail="This PDF references legacy Cloudflare R2 storage, which is no longer configured.",
+        )
+
+    # 3. Local filesystem (legacy file_path, UPLOAD_DIR/<sha256>.pdf, or bundled SAMPLES_DIR)
     p = _resolve_local_or_sample_pdf(run)
     if p is None:
         raise HTTPException(status_code=404, detail="PDF file not found")

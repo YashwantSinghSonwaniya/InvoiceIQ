@@ -1,12 +1,13 @@
-"""Dual-backend PDF storage abstraction: private Cloudflare R2 (S3-compatible via boto3)
-with automatic local filesystem fallback.
+"""Dual-backend PDF storage abstraction: private Tigris Object Storage
+(S3-compatible via boto3) with automatic local filesystem fallback.
 
-- Content-addressed keys: `<R2_PREFIX>/<sha256>.pdf`, stored in `ProcessingRun.file_path`
-  as `r2://<R2_PREFIX>/<sha256>.pdf` so existing local file_path rows remain 100% compatible.
-- Streams R2 downloads in chunks so large PDFs are never buffered entirely in memory.
-- Distinguishes genuinely missing objects (`StorageNotFoundError` -> HTTP 404) from
-  transient R2 connectivity/service outages (`StorageUnavailableError` -> HTTP 503).
-- Never logs or exposes R2 credentials, account IDs, or bucket URLs.
+- Content-addressed keys: `<TIGRIS_PREFIX>/<sha256>.pdf`, stored in
+  `ProcessingRun.file_path` as `tigris://<TIGRIS_PREFIX>/<sha256>.pdf`.
+- Preserves compatibility with existing local `file_path` rows and explicitly
+  recognizes legacy `r2://` references without reinterpreting them as Tigris objects.
+- Streams downloads in 64 KB chunks with an eager first-chunk read so initial
+  outages return HTTP 503 cleanly before response headers are sent.
+- Never logs or exposes credentials, endpoint URLs, or bucket names in API responses.
 """
 from __future__ import annotations
 
@@ -16,18 +17,20 @@ from pathlib import Path
 from typing import Iterator, Optional, Tuple
 
 from app.config import (
-    R2_ACCESS_KEY_ID,
-    R2_ACCOUNT_ID,
-    R2_BUCKET,
-    R2_ENABLED,
-    R2_PREFIX,
-    R2_SECRET_ACCESS_KEY,
+    TIGRIS_ACCESS_KEY_ID,
+    TIGRIS_BUCKET,
+    TIGRIS_ENABLED,
+    TIGRIS_ENDPOINT_URL,
+    TIGRIS_PREFIX,
+    TIGRIS_REGION,
+    TIGRIS_SECRET_ACCESS_KEY,
     UPLOAD_DIR,
 )
 
 log = logging.getLogger(__name__)
 
-R2_SCHEME = "r2://"
+TIGRIS_SCHEME = "tigris://"
+LEGACY_R2_SCHEME = "r2://"
 STREAM_CHUNK_BYTES = 64 * 1024  # 64 KB chunks
 
 
@@ -40,26 +43,34 @@ class StorageNotFoundError(StorageError):
 
 
 class StorageUnavailableError(StorageError):
-    """Raised on transient R2 connectivity, timeout, or 5xx errors (HTTP 503)."""
+    """Raised on transient object storage connectivity, timeout, or 5xx errors (HTTP 503)."""
 
 
-def is_r2_configured() -> bool:
-    return bool(R2_ENABLED)
+def is_tigris_configured() -> bool:
+    return bool(TIGRIS_ENABLED)
 
 
-def is_r2_ref(ref: Optional[str]) -> bool:
-    return bool(ref and ref.startswith(R2_SCHEME))
+def is_tigris_ref(ref: Optional[str]) -> bool:
+    return bool(ref and ref.startswith(TIGRIS_SCHEME))
 
 
-def r2_key_for_sha256(sha256: str) -> str:
-    prefix = R2_PREFIX.strip("/")
+def is_legacy_r2_ref(ref: Optional[str]) -> bool:
+    return bool(ref and ref.startswith(LEGACY_R2_SCHEME))
+
+
+def is_remote_ref(ref: Optional[str]) -> bool:
+    return is_tigris_ref(ref) or is_legacy_r2_ref(ref)
+
+
+def tigris_key_for_sha256(sha256: str) -> str:
+    prefix = TIGRIS_PREFIX.strip("/")
     return f"{prefix}/{sha256}.pdf" if prefix else f"{sha256}.pdf"
 
 
-def parse_r2_key(ref: str) -> str:
-    if not is_r2_ref(ref):
-        raise ValueError("Not an r2:// reference")
-    return ref[len(R2_SCHEME) :].lstrip("/")
+def parse_tigris_key(ref: str) -> str:
+    if not is_tigris_ref(ref):
+        raise ValueError("Not a tigris:// reference")
+    return ref[len(TIGRIS_SCHEME) :].lstrip("/")
 
 
 def _is_not_found_client_error(exc: Exception) -> bool:
@@ -69,12 +80,18 @@ def _is_not_found_client_error(exc: Exception) -> bool:
     return status == 404 or code in {"404", "NoSuchKey", "NotFound"}
 
 
+def _close_body(body) -> None:
+    try:
+        body.close()
+    except Exception:
+        pass
+
+
 @lru_cache(maxsize=1)
-def _get_r2_client():
+def _get_tigris_client():
     import boto3
     from botocore.config import Config as BotoConfig
 
-    endpoint = f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
     cfg = BotoConfig(
         connect_timeout=5,
         read_timeout=15,
@@ -83,37 +100,37 @@ def _get_r2_client():
     )
     return boto3.client(
         "s3",
-        endpoint_url=endpoint,
-        aws_access_key_id=R2_ACCESS_KEY_ID,
-        aws_secret_access_key=R2_SECRET_ACCESS_KEY,
-        region_name="auto",
+        endpoint_url=TIGRIS_ENDPOINT_URL,
+        aws_access_key_id=TIGRIS_ACCESS_KEY_ID,
+        aws_secret_access_key=TIGRIS_SECRET_ACCESS_KEY,
+        region_name=TIGRIS_REGION,
         config=cfg,
     )
 
 
 def put_pdf(sha256: str, data: bytes, local_path: Optional[Path] = None) -> Tuple[str, str, Optional[str]]:
-    """Persist PDF bytes to Cloudflare R2 if configured, else local filesystem.
+    """Persist PDF bytes to Tigris if configured, else local filesystem.
 
     Returns (storage_ref, backend_used, sanitized_warning):
-      - backend_used is 'r2' or 'local'
-      - On R2 connectivity/service failure, gracefully falls back to local_path (or UPLOAD_DIR)
-        and returns a sanitized warning string (never containing credentials).
+      - backend_used is 'tigris' or 'local'
+      - On Tigris connectivity/service failure, gracefully falls back to local_path
+        (or UPLOAD_DIR) and returns a sanitized warning string without secrets.
     """
     fallback_path = local_path or (UPLOAD_DIR / f"{sha256}.pdf")
     if not fallback_path.exists():
         fallback_path.write_bytes(data)
 
-    if not is_r2_configured():
+    if not is_tigris_configured():
         return str(fallback_path), "local", None
 
-    key = r2_key_for_sha256(sha256)
-    ref = f"{R2_SCHEME}{key}"
+    key = tigris_key_for_sha256(sha256)
+    ref = f"{TIGRIS_SCHEME}{key}"
     try:
-        client = _get_r2_client()
+        client = _get_tigris_client()
         # Idempotent check: skip re-upload if this exact SHA-256 object already exists
         already_present = False
         try:
-            client.head_object(Bucket=R2_BUCKET, Key=key)
+            client.head_object(Bucket=TIGRIS_BUCKET, Key=key)
             already_present = True
         except Exception as head_exc:
             if not _is_not_found_client_error(head_exc):
@@ -121,47 +138,41 @@ def put_pdf(sha256: str, data: bytes, local_path: Optional[Path] = None) -> Tupl
 
         if not already_present:
             client.put_object(
-                Bucket=R2_BUCKET,
+                Bucket=TIGRIS_BUCKET,
                 Key=key,
                 Body=data,
                 ContentType="application/pdf",
             )
-        return ref, "r2", None
+        return ref, "tigris", None
     except Exception as exc:
         err_name = type(exc).__name__
-        log.warning("R2 upload failed (%s); falling back to local storage", err_name)
-        return str(fallback_path), "local", f"R2 unavailable ({err_name}); stored locally"
+        log.warning("Tigris upload failed (%s); falling back to local storage", err_name)
+        return str(fallback_path), "local", f"Tigris unavailable ({err_name}); stored locally"
 
 
-def _close_body(body) -> None:
-    try:
-        body.close()
-    except Exception:
-        pass
+def open_tigris_stream(ref: str) -> Tuple[Iterator[bytes], Optional[int]]:
+    """Open a streaming iterator over a Tigris PDF object.
 
-
-def open_r2_stream(ref: str) -> Tuple[Iterator[bytes], Optional[int]]:
-    """Open a streaming iterator over an R2 PDF object.
+    Refuses non-`tigris://` references (including legacy `r2://` refs) so old records
+    are never silently queried against Tigris.
 
     Eagerly reads only the first 64 KB chunk before returning so initial read/timeout
-    failures are converted into `StorageUnavailableError` (HTTP 503) before response
-    headers are sent, while keeping the rest of the PDF streamed chunk by chunk.
-
-    Raises:
-      - StorageNotFoundError when the object does not exist (404 / NoSuchKey).
-      - StorageUnavailableError on connectivity, timeout, auth, or 5xx failures (503).
+    failures convert into `StorageUnavailableError` (HTTP 503) before response headers
+    are sent, while streaming the remaining chunks without full-file buffering.
     """
-    if not is_r2_configured():
-        raise StorageUnavailableError("Cloudflare R2 storage is not configured on this server.")
+    if not is_tigris_ref(ref):
+        raise ValueError("open_tigris_stream requires a tigris:// reference")
+    if not is_tigris_configured():
+        raise StorageUnavailableError("Tigris object storage is not configured on this server.")
 
-    key = parse_r2_key(ref)
+    key = parse_tigris_key(ref)
     try:
-        client = _get_r2_client()
-        resp = client.get_object(Bucket=R2_BUCKET, Key=key)
+        client = _get_tigris_client()
+        resp = client.get_object(Bucket=TIGRIS_BUCKET, Key=key)
     except Exception as exc:
         if _is_not_found_client_error(exc):
             raise StorageNotFoundError("PDF object not found in object storage.") from exc
-        log.warning("R2 fetch failed (%s)", type(exc).__name__)
+        log.warning("Tigris fetch failed (%s)", type(exc).__name__)
         raise StorageUnavailableError("Temporary object storage error while retrieving PDF.") from exc
 
     body = resp["Body"]
@@ -186,7 +197,7 @@ def open_r2_stream(ref: str) -> Tuple[Iterator[bytes], Optional[int]]:
         _close_body(body)
         if _is_not_found_client_error(exc):
             raise StorageNotFoundError("PDF object not found in object storage.") from exc
-        log.warning("R2 stream initial read failed (%s)", type(exc).__name__)
+        log.warning("Tigris stream initial read failed (%s)", type(exc).__name__)
         raise StorageUnavailableError("Temporary object storage error while retrieving PDF.") from exc
 
     def _chunk_iter() -> Iterator[bytes]:
@@ -198,7 +209,7 @@ def open_r2_stream(ref: str) -> Tuple[Iterator[bytes], Optional[int]]:
         except StorageError:
             raise
         except Exception as exc:
-            log.warning("R2 stream read failed (%s)", type(exc).__name__)
+            log.warning("Tigris stream read failed (%s)", type(exc).__name__)
             raise StorageUnavailableError("Temporary object storage error while streaming PDF.") from exc
         finally:
             _close_body(body)

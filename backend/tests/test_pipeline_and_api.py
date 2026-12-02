@@ -813,9 +813,9 @@ def test_reset_demo_data_atomic_preserves_schema_and_rolls_back_on_failure():
 
 
 # ---------------------------------------------------------------------------
-# 10. Cloudflare R2 storage abstraction, streaming, 503 vs 404, and fallbacks
+# 10. Tigris Object Storage abstraction, streaming, 503 vs 404, and legacy R2
 # ---------------------------------------------------------------------------
-class _FakeR2Body:
+class _FakeS3Body:
     def __init__(self, data: bytes):
         self._data = data
         self.closed = False
@@ -828,20 +828,21 @@ class _FakeR2Body:
         self.closed = True
 
 
-class _FakeR2ClientError(Exception):
+class _FakeS3ClientError(Exception):
     def __init__(self, code: str, status: int):
         super().__init__(code)
         self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
 
 
-class _FakeR2Client:
+class _FakeTigrisClient:
     def __init__(self):
         self.objects = {}
         self.put_calls = 0
+        self.get_calls = 0
 
     def head_object(self, Bucket, Key):
         if Key not in self.objects:
-            raise _FakeR2ClientError("404", 404)
+            raise _FakeS3ClientError("404", 404)
         return {"ContentLength": len(self.objects[Key])}
 
     def put_object(self, Bucket, Key, Body, ContentType="application/pdf"):
@@ -849,45 +850,48 @@ class _FakeR2Client:
         self.objects[Key] = Body
 
     def get_object(self, Bucket, Key):
+        self.get_calls += 1
         if Key not in self.objects:
-            raise _FakeR2ClientError("NoSuchKey", 404)
+            raise _FakeS3ClientError("NoSuchKey", 404)
         data = self.objects[Key]
-        return {"Body": _FakeR2Body(data), "ContentLength": len(data)}
+        return {"Body": _FakeS3Body(data), "ContentLength": len(data)}
 
 
-def test_r2_storage_upload_dedup_and_streaming_retrieval():
-    """R2 upload stores r2://invoices/<sha256>.pdf, skips redundant put_object on duplicates,
-    and streams PDF bytes through GET /api/runs/{id}/file even when local disk copy is absent.
+def test_tigris_storage_upload_dedup_and_streaming_retrieval():
+    """Tigris upload stores tigris://invoices/<sha256>.pdf, skips redundant put_object
+    on duplicates, and streams PDF bytes with Content-Length through GET /api/runs/{id}/file
+    even when the local disk copy is absent.
     """
     client = TestClient(app)
-    fake_r2 = _FakeR2Client()
+    fake_tigris = _FakeTigrisClient()
     pdf = SAMPLES_DIR / "01_northwind_INV-2026-0042.pdf"
     pdf_bytes = pdf.read_bytes()
 
-    with patch("app.storage.R2_ENABLED", True), \
-         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
-         patch("app.storage._get_r2_client", return_value=fake_r2), \
-         patch("app.routers.reference.is_r2_configured", return_value=True), \
-         patch("app.routers.runs.is_r2_configured", return_value=True):
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "invoiceiq-documents"), \
+         patch("app.storage._get_tigris_client", return_value=fake_tigris), \
+         patch("app.routers.reference.is_tigris_configured", return_value=True), \
+         patch("app.routers.runs.is_tigris_configured", return_value=True):
 
-        assert client.get("/api/health").json()["storage_backend"] == "r2"
+        health = client.get("/api/health").json()
+        assert health["storage_backend"] == "tigris"
 
         with SessionLocal() as db:
             run = create_run(db, "northwind_upload.pdf", source="upload")
         done = execute_run_sync(run.id, pdf, "northwind_upload.pdf", pace_ms=0)
         assert done.decision == "AUTO_APPROVED"
-        assert done.file_path.startswith("r2://invoices/")
-        assert fake_r2.put_calls == 1
+        assert done.file_path.startswith("tigris://invoices/")
+        assert fake_tigris.put_calls == 1
 
-        # Second put of identical bytes is deduplicated via head_object
+        # Duplicate upload detection: head_object skips redundant put_object
         from app.storage import put_pdf
         ref2, backend2, warn2 = put_pdf(done.file_sha256, pdf_bytes)
         assert ref2 == done.file_path
-        assert backend2 == "r2"
+        assert backend2 == "tigris"
         assert warn2 is None
-        assert fake_r2.put_calls == 1  # no duplicate put_object
+        assert fake_tigris.put_calls == 1
 
-        # Remove local cached copy to prove streaming comes from R2
+        # Remove local cached copy to prove streaming comes from Tigris
         from app.config import UPLOAD_DIR
         local_copy = UPLOAD_DIR / f"{done.file_sha256}.pdf"
         local_copy.unlink(missing_ok=True)
@@ -895,11 +899,12 @@ def test_r2_storage_upload_dedup_and_streaming_retrieval():
         resp = client.get(f"/api/runs/{done.id}/file")
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("application/pdf")
+        assert resp.headers.get("content-length") == str(len(pdf_bytes))
         assert resp.content == pdf_bytes
 
 
-def test_r2_retrieval_returns_503_on_outage_and_404_on_missing():
-    """Temporary R2 connectivity failure returns HTTP 503; genuinely missing object returns HTTP 404."""
+def test_tigris_retrieval_returns_503_on_outage_and_404_on_missing():
+    """Temporary Tigris connectivity failure returns HTTP 503; missing object returns HTTP 404."""
     client = TestClient(app)
     with SessionLocal() as db:
         r = ProcessingRun(
@@ -907,66 +912,70 @@ def test_r2_retrieval_returns_503_on_outage_and_404_on_missing():
             source="upload",
             status="completed",
             file_sha256="deadbeef" * 8,
-            file_path="r2://invoices/" + ("deadbeef" * 8) + ".pdf",
+            file_path="tigris://invoices/" + ("deadbeef" * 8) + ".pdf",
         )
         db.add(r)
         db.commit()
         run_id = r.id
 
     # 1. Transient outage -> HTTP 503
-    class _BrokenR2:
+    class _BrokenTigris:
         def get_object(self, Bucket, Key):
-            raise ConnectionError("R2 endpoint unreachable")
+            raise ConnectionError("Tigris endpoint unreachable")
 
-    with patch("app.storage.R2_ENABLED", True), \
-         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
-         patch("app.storage._get_r2_client", return_value=_BrokenR2()), \
-         patch("app.routers.runs.is_r2_configured", return_value=True):
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "invoiceiq-documents"), \
+         patch("app.storage._get_tigris_client", return_value=_BrokenTigris()), \
+         patch("app.routers.runs.is_tigris_configured", return_value=True):
         resp_503 = client.get(f"/api/runs/{run_id}/file")
         assert resp_503.status_code == 503
 
     # 2. Genuinely missing object (NoSuchKey) -> HTTP 404
-    empty_r2 = _FakeR2Client()
-    with patch("app.storage.R2_ENABLED", True), \
-         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
-         patch("app.storage._get_r2_client", return_value=empty_r2), \
-         patch("app.routers.runs.is_r2_configured", return_value=True):
+    empty_tigris = _FakeTigrisClient()
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "invoiceiq-documents"), \
+         patch("app.storage._get_tigris_client", return_value=empty_tigris), \
+         patch("app.routers.runs.is_tigris_configured", return_value=True):
         resp_404 = client.get(f"/api/runs/{run_id}/file")
         assert resp_404.status_code == 404
 
 
-def test_r2_upload_failure_falls_back_to_local_storage_without_leaking_secrets():
-    """If R2 fails during stage_intake, pipeline falls back cleanly to local storage and completes."""
+def test_tigris_upload_failure_falls_back_to_local_storage_without_leaking_secrets():
+    """If Tigris fails during stage_intake, pipeline falls back to local storage and never leaks secrets."""
     pdf = SAMPLES_DIR / "01_northwind_INV-2026-0042.pdf"
 
-    class _FailingPutR2:
+    class _FailingPutTigris:
         def head_object(self, Bucket, Key):
             raise ConnectionError("timeout")
 
-    with patch("app.storage.R2_ENABLED", True), \
-         patch("app.storage.R2_BUCKET", "secret-bucket-name"), \
-         patch("app.storage.R2_SECRET_ACCESS_KEY", "super-secret-r2-key"), \
-         patch("app.storage._get_r2_client", return_value=_FailingPutR2()):
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "secret-tigris-bucket"), \
+         patch("app.storage.TIGRIS_ACCESS_KEY_ID", "tid_super_secret_access"), \
+         patch("app.storage.TIGRIS_SECRET_ACCESS_KEY", "tsec_super_secret_key"), \
+         patch("app.storage.TIGRIS_ENDPOINT_URL", "https://secret.tigris.example"), \
+         patch("app.storage._get_tigris_client", return_value=_FailingPutTigris()):
         with SessionLocal() as db:
             run = create_run(db, "fallback_test.pdf", source="upload")
         done = execute_run_sync(run.id, pdf, "fallback_test.pdf", pace_ms=0)
 
     assert done.status == "completed"
     assert done.decision == "AUTO_APPROVED"
-    assert not done.file_path.startswith("r2://")
+    assert not done.file_path.startswith("tigris://")
     assert Path(done.file_path).is_file()
-    # Ensure no secrets leaked into intake step details
+
     from app.models import RunStep
     with SessionLocal() as db:
         intake_step = db.query(RunStep).filter_by(run_id=done.id, stage_key="intake").first()
         serialized = json.dumps(intake_step.details)
-        assert "super-secret-r2-key" not in serialized
-        assert "secret-bucket-name" not in serialized
+        assert "tid_super_secret_access" not in serialized
+        assert "tsec_super_secret_key" not in serialized
+        assert "secret-tigris-bucket" not in serialized
+        assert "secret.tigris.example" not in serialized
         assert intake_step.details["storage_backend"] == "local"
 
 
-def test_r2_initial_chunk_read_failure_closes_body_and_returns_503():
-    """If get_object() succeeds but reading the first chunk fails, open_r2_stream() closes
+def test_tigris_initial_chunk_read_failure_closes_body_and_returns_503():
+    """If get_object() succeeds but reading the first chunk fails, open_tigris_stream() closes
     the body and raises StorageUnavailableError, and GET /api/runs/{id}/file returns HTTP 503.
     """
     client = TestClient(app)
@@ -976,7 +985,7 @@ def test_r2_initial_chunk_read_failure_closes_body_and_returns_503():
             source="upload",
             status="completed",
             file_sha256="cafebabe" * 8,
-            file_path="r2://invoices/" + ("cafebabe" * 8) + ".pdf",
+            file_path="tigris://invoices/" + ("cafebabe" * 8) + ".pdf",
         )
         db.add(r)
         db.commit()
@@ -995,24 +1004,24 @@ def test_r2_initial_chunk_read_failure_closes_body_and_returns_503():
 
     body = _FailFirstChunkBody()
 
-    class _R2Client:
+    class _TigrisClient:
         def get_object(self, Bucket, Key):
             return {"Body": body, "ContentLength": 1024}
 
-    with patch("app.storage.R2_ENABLED", True), \
-         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
-         patch("app.storage._get_r2_client", return_value=_R2Client()), \
-         patch("app.routers.runs.is_r2_configured", return_value=True):
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "invoiceiq-documents"), \
+         patch("app.storage._get_tigris_client", return_value=_TigrisClient()), \
+         patch("app.routers.runs.is_tigris_configured", return_value=True):
         resp = client.get(f"/api/runs/{run_id}/file")
         assert resp.status_code == 503
         assert body.closed is True
 
 
-def test_r2_mid_stream_read_failure_raises_storage_unavailable_and_closes_body():
+def test_tigris_mid_stream_read_failure_raises_storage_unavailable_and_closes_body():
     """If reading fails after chunk 1 has been yielded, the generator converts the error
     to StorageUnavailableError (aborting the incomplete response safely) and closes the body.
     """
-    from app.storage import StorageUnavailableError, open_r2_stream
+    from app.storage import StorageUnavailableError, open_tigris_stream
 
     class _MidStreamFailBody:
         def __init__(self):
@@ -1027,18 +1036,62 @@ def test_r2_mid_stream_read_failure_raises_storage_unavailable_and_closes_body()
 
     body = _MidStreamFailBody()
 
-    class _R2Client:
+    class _TigrisClient:
         def get_object(self, Bucket, Key):
             return {"Body": body, "ContentLength": 4096}
 
-    with patch("app.storage.R2_ENABLED", True), \
-         patch("app.storage.R2_BUCKET", "test-private-bucket"), \
-         patch("app.storage._get_r2_client", return_value=_R2Client()):
-        stream, length = open_r2_stream("r2://invoices/sample.pdf")
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "invoiceiq-documents"), \
+         patch("app.storage._get_tigris_client", return_value=_TigrisClient()):
+        stream, length = open_tigris_stream("tigris://invoices/sample.pdf")
         assert length == 4096
         assert next(stream) == b"%PDF-1.7 first chunk"
         with pytest.raises(StorageUnavailableError):
             next(stream)
         assert body.closed is True
+
+
+def test_legacy_r2_refs_not_queried_against_tigris_and_local_refs_compatible():
+    """Legacy r2:// records must NEVER be queried against Tigris and must return a clear
+    controlled HTTP 503 when no local/sample copy exists. Existing local file paths still work.
+    """
+    client = TestClient(app)
+    fake_tigris = _FakeTigrisClient()
+    local_pdf = SAMPLES_DIR / "01_northwind_INV-2026-0042.pdf"
+
+    with SessionLocal() as db:
+        legacy_r2_run = ProcessingRun(
+            filename_original="old_r2.pdf",
+            source="upload",
+            status="completed",
+            file_sha256="11112222" * 8,
+            file_path="r2://invoices/" + ("11112222" * 8) + ".pdf",
+        )
+        legacy_local_run = ProcessingRun(
+            filename_original="old_local.pdf",
+            source="upload",
+            status="completed",
+            file_sha256="33334444" * 8,
+            file_path=str(local_pdf),
+        )
+        db.add_all([legacy_r2_run, legacy_local_run])
+        db.commit()
+        r2_id, local_id = legacy_r2_run.id, legacy_local_run.id
+
+    with patch("app.storage.TIGRIS_ENABLED", True), \
+         patch("app.storage.TIGRIS_BUCKET", "invoiceiq-documents"), \
+         patch("app.storage._get_tigris_client", return_value=fake_tigris), \
+         patch("app.routers.runs.is_tigris_configured", return_value=True):
+        # Legacy r2:// must NOT hit Tigris and must return controlled 503
+        r2_resp = client.get(f"/api/runs/{r2_id}/file")
+        assert r2_resp.status_code == 503
+        assert "legacy" in r2_resp.json()["error"]["message"].lower()
+        assert fake_tigris.get_calls == 0
+
+        # Existing local file_path remains 100% compatible even when Tigris is enabled
+        local_resp = client.get(f"/api/runs/{local_id}/file")
+        assert local_resp.status_code == 200
+        assert local_resp.content.startswith(b"%PDF")
+        assert fake_tigris.get_calls == 0
 
 
